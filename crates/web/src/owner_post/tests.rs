@@ -4,6 +4,7 @@ use axum::{
     middleware,
 };
 use crew_store::Store;
+use futures_util::StreamExt;
 use http_body_util::BodyExt;
 use sha2::{Digest, Sha256};
 use std::{
@@ -295,24 +296,48 @@ async fn validates_guards_limits_and_storage_before_admission() {
         413
     );
     let mut big = valid.clone();
-    big.size = owner_posts::MAX_FILE_BYTES + 1;
-    assert_eq!(fixture.status(upload(&[big.clone()], &[])).await, 413);
-    big.size -= 1;
+    big.size = owner_posts::MAX_ATTACHMENT_BYTES + 1;
+    let response = fixture
+        .app
+        .clone()
+        .oneshot(fixture.request(Body::from(upload(&[big.clone()], &[]))))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert!(
+        std::str::from_utf8(&body)
+            .unwrap()
+            .contains("Attachments must total 1 GiB or less.")
+    );
+    big.size = usize::MAX;
+    assert_eq!(
+        fixture
+            .status(upload(&[big.clone(), big.clone()], &[]))
+            .await,
+        413
+    );
+    big.size = owner_posts::MAX_ATTACHMENT_BYTES / 2;
     assert_eq!(fixture.status(upload(&vec![big; 3], &[])).await, 413);
-    let oversized = vec![0; owner_posts::MAX_FILE_BYTES + 1];
+    let oversized = vec![0; 64 * 1024];
     assert_eq!(
         fixture
             .status(upload(std::slice::from_ref(&valid), &[&oversized]))
             .await,
-        413
+        400
     );
 
     let small = upload(std::slice::from_ref(&valid), &[bytes]);
-    let epilogue = vec![0; attachments::BODY_LIMIT + 1 - small.len()];
-    let stream = futures_util::stream::iter([
-        Ok::<Bytes, std::io::Error>(small.into()),
-        Ok(epilogue.into()),
-    ]);
+    let epilogue_len = attachments::BODY_LIMIT + 1 - small.len();
+    let chunk = Bytes::from(vec![0; 64 * 1024]);
+    let stream = futures_util::stream::iter(
+        std::iter::once(Ok::<Bytes, std::io::Error>(small.into()))
+            .chain(
+                (0..epilogue_len.div_ceil(chunk.len()))
+                    .map(|i| Ok(chunk.slice(..(epilogue_len - i * chunk.len()).min(chunk.len())))),
+            )
+            .collect::<Vec<_>>(),
+    );
     let request = fixture.request(Body::from_stream(stream));
     assert_eq!(
         fixture.app.clone().oneshot(request).await.unwrap().status(),
@@ -333,7 +358,7 @@ async fn validates_guards_limits_and_storage_before_admission() {
         .mode(0o600)
         .open(capacity.join("occupancy"))
         .unwrap()
-        .set_len(1024 * 1024 * 1024)
+        .set_len(2 * 1024 * 1024 * 1024)
         .unwrap();
     assert_eq!(
         fixture
@@ -350,4 +375,33 @@ async fn validates_guards_limits_and_storage_before_admission() {
     assert_eq!(fixture.status(upload(&[valid], &[bytes])).await, 503);
     assert_eq!(fixture.count("commands"), 0);
     assert_eq!(fixture.count("mail"), 0);
+}
+
+#[tokio::test]
+async fn refuses_unterminated_multipart_framing_without_reading_whole_body() {
+    let fixture = Fixture::new();
+    let chunk = Bytes::from(vec![b'a'; 16 * 1024]);
+    for prefix in [
+        Vec::new(),
+        format!("--{BOUNDARY}\r\nContent-Disposition: ").into_bytes(),
+    ] {
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = count.clone();
+        let chunk = chunk.clone();
+        let stream = futures_util::stream::iter(std::iter::once(Ok::<_, std::io::Error>(
+            Bytes::from(prefix),
+        )))
+        .chain(futures_util::stream::repeat_with(move || {
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(chunk.clone())
+        }));
+        let response = fixture
+            .app
+            .clone()
+            .oneshot(fixture.request(Body::from_stream(stream)))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(count.load(std::sync::atomic::Ordering::Relaxed) <= 6);
+    }
 }

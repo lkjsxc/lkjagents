@@ -11,8 +11,19 @@ pub const OPERATION: &str = "owner_post";
 pub const REPLY: &str = "concierge_reply";
 pub const MAX_TEXT_BYTES: usize = 64 * 1024;
 pub const MAX_FILES: usize = 4;
-pub const MAX_FILE_BYTES: usize = 8 * 1024 * 1024;
-pub const MAX_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
+pub const MAX_ATTACHMENT_BYTES: usize = 1024 * 1024 * 1024;
+
+/// Refuse overflow as well as totals above the Post budget.
+pub fn attachments_fit(sizes: impl IntoIterator<Item = usize>) -> bool {
+    sizes
+        .into_iter()
+        .try_fold(0usize, |total, size| {
+            total
+                .checked_add(size)
+                .filter(|&next| next <= MAX_ATTACHMENT_BYTES)
+        })
+        .is_some()
+}
 const MAX_IDENTIFIER_BYTES: usize = 128;
 
 type Result<T> = std::result::Result<T, Error>;
@@ -102,10 +113,8 @@ fn intent(
     let id = identity(owner, key, text, !files.is_empty())?;
     let dir = directory(state, &id);
     if files.len() > MAX_FILES
-        || files
-            .iter()
-            .any(|file| !file.manifest.valid() || file.manifest.size > MAX_FILE_BYTES)
-        || files.iter().map(|file| file.manifest.size).sum::<usize>() > MAX_ATTACHMENT_BYTES
+        || files.iter().any(|file| !file.manifest.valid())
+        || !attachments_fit(files.iter().map(|file| file.manifest.size))
         || files.iter().enumerate().any(|(index, file)| {
             let ext = file
                 .path

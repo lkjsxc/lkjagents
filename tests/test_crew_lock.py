@@ -1,10 +1,11 @@
 """Exercise shared crew locks and raw flock on the same disposable inode."""
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import json
 import os
 from pathlib import Path
 import select
+import signal
 import subprocess
 from tempfile import TemporaryDirectory
 import time
@@ -80,6 +81,83 @@ class CrewLock(unittest.TestCase):
         child.stdin.write("release\n")
         child.stdin.flush()
         self.assertEqual(child.wait(timeout=5), 0, child.stderr.read())
+
+    def queue(self, stack, seat, pids, *args, command=HOLD):
+        child = stack.enter_context(self.start([BINARY, "lock", "quiet", *args, "--", *command], seat))
+        pids.append(child.pid)
+        state = self.status(lambda state: len(state["waiters"]) == len(pids))
+        self.assertEqual([row["pid"] for row in state["waiters"]], pids)
+        return child
+
+    def stop(self, child):
+        child.send_signal(signal.SIGSTOP)
+        _, status = os.waitpid(child.pid, os.WUNTRACED)
+        self.assertTrue(os.WIFSTOPPED(status))
+
+    def test_only_queue_head_can_acquire(self):
+        with ExitStack() as stack:
+            holder = stack.enter_context(self.start([BINARY, "lock", "quiet", "--", *HOLD], "holder"))
+            self.ready(holder)
+            pids = []
+            first = self.queue(stack, "first", pids)
+            second = self.queue(stack, "second", pids)
+            self.stop(first)
+            self.release(holder)
+            third = self.queue(stack, "third", pids)
+            # Delay only the oldest waiter while the flock is free. Both a
+            # queued follower and a fresh arrival must wait for it.
+            self.assertFalse(select.select([second.stdout, third.stdout], [], [], 0.25)[0])
+            self.assertIsNone(self.status()["holder"])
+            immediate = self.crew("quiet", "--wait", "0", "--", "true")
+            self.assertEqual(immediate.returncode, 0, immediate.stderr)
+            self.assertEqual([row["pid"] for row in self.status()["waiters"]], pids)
+            first.send_signal(signal.SIGCONT)
+            for child in (first, second, third):
+                self.ready(child)
+                self.assertEqual(self.status()["holder"]["pid"], child.pid)
+                self.release(child)
+        self.assertFalse(list(self.records.iterdir()))
+
+    def test_dead_queue_head_is_skipped_without_status_pruning(self):
+        with ExitStack() as stack:
+            holder = stack.enter_context(self.start([BINARY, "lock", "quiet", "--", *HOLD], "holder"))
+            self.ready(holder)
+            pids = []
+            first = self.queue(stack, "first", pids)
+            next_waiter = self.queue(stack, "next", pids)
+            first.kill()
+            self.assertEqual(first.wait(timeout=5), -signal.SIGKILL)
+            self.release(holder)
+            self.ready(next_waiter)
+            self.assertEqual(len(list(self.records.iterdir())), 1)
+            self.release(next_waiter)
+
+    def test_timeout_and_nested_try_release_queue_positions(self):
+        with ExitStack() as stack:
+            outer = stack.enter_context(self.start([BINARY, "lock", "quiet", "--", *HOLD], "outer"))
+            inner = stack.enter_context(self.start([BINARY, "lock", "inner", "--", *HOLD], "inner"))
+            self.ready(outer)
+            self.ready(inner)
+            pids = []
+            timeout = self.queue(stack, "timeout", pids, "--wait", "2", command=["false"])
+            nested = self.queue(stack, "nested", pids, command=[BINARY, "lock", "--wait", "0", "inner",
+                                                              "--", "touch", "unexpected"])
+            next_waiter = self.queue(stack, "next", pids)
+            self.assertEqual(timeout.wait(timeout=5), 1)
+            self.assertIn("timed out waiting for lock", timeout.stderr.read())
+            self.assertEqual([row["pid"] for row in self.status()["waiters"]], pids[1:])
+            self.release(outer)
+            self.assertEqual(nested.wait(timeout=5), 1)
+            self.assertIn('inner: holder "inner"', nested.stderr.read())
+            self.assertFalse((self.home / "unexpected").exists())
+            state = self.crew("status", "inner", "--json")
+            self.assertEqual(state.returncode, 0, state.stderr)
+            self.assertFalse(json.loads(state.stdout)["waiters"])
+            self.ready(next_waiter)
+            self.assertEqual(self.status()["holder"]["pid"], next_waiter.pid)
+            self.release(next_waiter)
+            self.release(inner)
+        self.assertFalse(list(self.records.iterdir()))
 
     def test_holder_waiter_order_and_cleanup(self):
         with self.start([BINARY, "lock", "quiet", "--", *HOLD], "holder-seat") as holder:

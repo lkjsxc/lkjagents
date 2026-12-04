@@ -259,7 +259,7 @@ export class PostOutbox {
         if (selected.missing || this.acknowledged(item)) return;
         this.sending = item.key; this.changed();
         const controller = new AbortController();
-        const deadline = window.setTimeout(() => controller.abort(), item.attachments ? 120_000 : 10_000);
+        const deadline = window.setTimeout(() => controller.abort(), item.attachments ? 31 * 60_000 : 10_000);
         try {
           if (!selected.online) throw new Error("offline");
           const receipt = await submitPost(item, files, controller.signal);

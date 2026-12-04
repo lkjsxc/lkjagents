@@ -162,7 +162,7 @@ fn conflict() -> Failure {
 }
 
 fn too_large() -> Failure {
-    Failure::new(413, "Post exceeds the attachment limits")
+    Failure::new(413, "Attachments must total 1 GiB or less.")
 }
 
 fn media(headers: &HeaderMap) -> Option<String> {
@@ -206,7 +206,7 @@ async fn submit(
         }
         let stream = request.with_limited_body().into_body().into_data_stream();
         let (input, files) = tokio::time::timeout(
-            Duration::from_secs(105),
+            Duration::from_secs(30 * 60),
             attachments::receive(&gate, stream, boundary),
         )
         .await

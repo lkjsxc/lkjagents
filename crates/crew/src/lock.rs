@@ -202,9 +202,26 @@ fn boottime_ns() -> io::Result<u128> {
 // flock and fcntl locks are independent on the host filesystem.
 fn record_lock(file: &File, stem: &str, operation: libc::c_int) -> io::Result<bool> {
     let digest = Sha256::digest(stem.as_bytes());
+    // Participant witnesses occupy even offsets. Byte 1 serializes queue entry.
     let offset = i64::from_le_bytes(digest[..8].try_into().unwrap()) & (i64::MAX - 1);
+    let Some(range) = byte_lock(file, operation, offset, libc::F_WRLCK)? else {
+        return Ok(false);
+    };
+    Ok(operation == libc::F_OFD_SETLK
+        || (range.l_type == libc::F_WRLCK as libc::c_short
+            && range.l_pid == -1
+            && range.l_start == offset
+            && range.l_len == 1))
+}
+
+fn byte_lock(
+    file: &File,
+    operation: libc::c_int,
+    offset: i64,
+    lock_type: libc::c_int,
+) -> io::Result<Option<libc::flock>> {
     let mut range = libc::flock {
-        l_type: libc::F_WRLCK as libc::c_short,
+        l_type: lock_type as libc::c_short,
         l_whence: libc::SEEK_SET as libc::c_short,
         l_start: offset,
         l_len: 1,
@@ -212,18 +229,14 @@ fn record_lock(file: &File, stem: &str, operation: libc::c_int) -> io::Result<bo
     };
     if unsafe { libc::fcntl(file.as_raw_fd(), operation, &mut range) } == -1 {
         let error = io::Error::last_os_error();
-        if operation == libc::F_OFD_SETLK
+        if matches!(operation, libc::F_SETLK | libc::F_OFD_SETLK)
             && matches!(error.raw_os_error(), Some(libc::EACCES | libc::EAGAIN))
         {
-            return Ok(false);
+            return Ok(None);
         }
         return Err(error);
     }
-    Ok(operation == libc::F_OFD_SETLK
-        || (range.l_type == libc::F_WRLCK as libc::c_short
-            && range.l_pid == -1
-            && range.l_start == offset
-            && range.l_len == 1))
+    Ok(Some(range))
 }
 
 fn records(dir: &Path, file: &File, own: Option<&RecordPath>) -> io::Result<Vec<Record>> {
@@ -379,6 +392,10 @@ fn observe(record: Record, now: u128) -> Observed {
     }
 }
 
+fn waiter_order(record: &Record) -> (u128, u32) {
+    (record.since_ns, record.participant.pid)
+}
+
 fn recorded_holder(records: &mut Vec<Record>, id: FileId, pid: Option<u32>, now: u128) -> Holder {
     let mut holding = records
         .iter()
@@ -436,7 +453,7 @@ fn snapshot(
         None => None,
     };
     drop(file);
-    records.sort_unstable_by_key(|record| (record.since_ns, record.participant.pid));
+    records.sort_unstable_by_key(waiter_order);
     let waiters = records
         .into_iter()
         .filter(|record| !record.holding)
@@ -519,21 +536,44 @@ fn print_status(dir: &Path, name: Option<String>, json: bool) -> io::Result<()> 
     stdout.flush()
 }
 
-fn acquire(
+fn enter_queue(
+    file: &File,
+    records_dir: &Path,
+    path: &RecordPath,
+    record: &mut Record,
+) -> io::Result<Option<bool>> {
+    const QUEUE_BYTE: i64 = 1;
+    // A process lock keeps this short guard distinct from adjacent OFD witnesses.
+    if byte_lock(file, libc::F_SETLK, QUEUE_BYTE, libc::F_WRLCK)?.is_none() {
+        return Ok(None);
+    }
+    let entered = (|| {
+        let latest = records(records_dir, file, Some(path))?
+            .into_iter()
+            .filter(|other| !other.holding)
+            .map(|other| other.since_ns)
+            .max();
+        if latest.is_none() && try_lock(file)? {
+            return Ok(true);
+        }
+        // Assign the order and publish together so an unpublished waiter
+        // cannot later appear ahead of an already visible one.
+        record.since_ns = boottime_ns()?.max(latest.map_or(0, |time| time.saturating_add(1)));
+        record.participant.started_at = chrono::Utc::now();
+        path.publish(record)?;
+        Ok(false)
+    })();
+    byte_lock(file, libc::F_SETLK, QUEUE_BYTE, libc::F_UNLCK)?;
+    entered.map(Some)
+}
+
+fn report_contention(
     file: &File,
     records_dir: &Path,
     path: &RecordPath,
     record: &Record,
     name: &str,
-    limit: Option<Duration>,
-) -> io::Result<bool> {
-    let start = Instant::now();
-    if try_lock(file)? {
-        return Ok(true);
-    }
-    if limit != Some(Duration::ZERO) {
-        path.publish(record)?;
-    }
+) {
     let holder = (|| {
         let mut records = records(records_dir, file, Some(path))?;
         let pid = kernel_holders()?.get(&record.file).copied().flatten();
@@ -546,10 +586,41 @@ fn acquire(
     })()
     .unwrap_or(Holder::Unknown { pid: None });
     eprintln!("{name}: {}", describe_holder(&holder));
+}
+
+fn acquire(
+    file: &File,
+    records_dir: &Path,
+    path: &RecordPath,
+    record: &mut Record,
+    name: &str,
+    limit: Option<Duration>,
+) -> io::Result<bool> {
+    if limit == Some(Duration::ZERO) {
+        let acquired = try_lock(file)?;
+        if !acquired {
+            report_contention(file, records_dir, path, record, name);
+        }
+        return Ok(acquired);
+    }
+    let start = Instant::now();
     let limit = limit.unwrap_or(Duration::MAX);
+    let mut queued = false;
     while start.elapsed() < limit {
-        if try_lock(file)? {
-            return Ok(true);
+        if queued {
+            let older_waiter = records(records_dir, file, Some(path))?
+                .iter()
+                .any(|other| !other.holding && waiter_order(other) < waiter_order(record));
+            if !older_waiter && start.elapsed() < limit && try_lock(file)? {
+                return Ok(true);
+            }
+        } else if let Some(acquired) = enter_queue(file, records_dir, path, record)? {
+            if acquired {
+                return Ok(true);
+            }
+            queued = true;
+            report_contention(file, records_dir, path, record, name);
+            continue;
         }
         thread::sleep(
             limit
@@ -592,7 +663,7 @@ fn run_command<L>(
         &file,
         &records_dir,
         &path,
-        &record,
+        &mut record,
         &name,
         args.wait.map(Duration::from_secs),
     )? {

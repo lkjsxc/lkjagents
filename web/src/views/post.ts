@@ -2,7 +2,7 @@
 import { LiveView } from "../api";
 import { ownerPostAvailable } from "../capabilities";
 import { h, replace, svgIcon } from "../dom";
-import { allowedFiles, loadFiles, samePost } from "../post-files";
+import { allowedFiles, fileExt, loadFiles, samePost } from "../post-files";
 import { OUTBOX_FULL, OUTBOX_LIMIT, type PendingPost, postOutbox, readDraft, SAVE_FAILED, saveDraft } from "../post-outbox";
 import type { MountedView, ViewEnv } from "../registry";
 import type { Attachment, PostRow, PostsData, ReceivedPost, Source } from "../types";
@@ -28,7 +28,7 @@ export function mountPost(el: HTMLElement, env: ViewEnv): MountedView {
   area.value = readDraft(env.instance); // the only restoration of a draft into this mounted node
   const submit = h("button", { type: "button", class: "btn primary", title: keyLabel("Mod+Enter"), "data-post-submit": "" }, "Send");
   const picker = h("input", { type: "file", multiple: true, hidden: true, "aria-label": "Attachments", "data-post-files": "" });
-  const attach = h("button", { type: "button", class: "btn", "data-post-attach": "" }, "Attach files");
+  const attach = h("button", { type: "button", class: "btn", "data-post-attach": "" }, svgIcon("attach"), "Attach files");
   const chips = h("ul", { class: "post-attachments", "aria-label": "Attachments", "data-post-attachments": "" });
   const result = h("div", { class: "cresult", role: "status", "data-post-result": "" });
   const outbox = h("div", { class: "post-outbox", "data-post-outbox": "" });
@@ -77,7 +77,7 @@ export function mountPost(el: HTMLElement, env: ViewEnv): MountedView {
       attachments.push(item);
       const remove = h("button", { class: "btn", type: "button", "aria-label": "Remove " + file.name }, "×");
       const image = preview ? h("img", { src: preview, alt: "" }) : null;
-      const chip = h("li", null, image, h("span", null, file.name + " · " + fileSize(file.size)), remove);
+      const chip = h("li", { "data-ext": fileExt(file.name) }, image, h("span", null, file.name + " · " + fileSize(file.size)), remove);
       image?.addEventListener("error", () => image.remove(), { once: true });
       remove.addEventListener("click", () => {
         attachments.splice(attachments.indexOf(item), 1);
@@ -105,10 +105,16 @@ export function mountPost(el: HTMLElement, env: ViewEnv): MountedView {
     if (!event.clipboardData.types.includes("text/plain")) event.preventDefault();
     addFiles(files);
   });
+  // Look only: the field shows it is a drop target while files are over it.
+  const dropping = (on: boolean): void => { compose.classList.toggle("dropping", on); };
   compose.addEventListener("dragover", (event) => {
-    if (event.dataTransfer?.types.includes("Files")) event.preventDefault();
+    if (event.dataTransfer?.types.includes("Files")) { event.preventDefault(); dropping(!admitting); }
+  });
+  compose.addEventListener("dragleave", (event) => {
+    if (!(event.relatedTarget instanceof Node) || !compose.contains(event.relatedTarget)) dropping(false);
   });
   compose.addEventListener("drop", (event) => {
+    dropping(false);
     if (!event.dataTransfer?.types.includes("Files")) return;
     event.preventDefault();
     addFiles(Array.from(event.dataTransfer.files));
@@ -292,5 +298,5 @@ function fileSize(bytes: number): string {
 
 function attachmentNames(files?: readonly Attachment[]): HTMLElement | null {
   return files?.length ? h("ul", { class: "post-attachment-names", "aria-label": "Attachments" },
-    files.map((file) => h("li", null, file.name + " · " + fileSize(file.size)))) : null;
+    files.map((file) => h("li", { "data-ext": fileExt(file.name) }, file.name + " · " + fileSize(file.size)))) : null;
 }

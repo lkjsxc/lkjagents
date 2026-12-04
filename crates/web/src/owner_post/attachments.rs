@@ -2,9 +2,7 @@
 use super::{Gate, Submission, Upload, conflict, invalid, too_large, unavailable};
 use crate::dto::Failure;
 use axum::body::BodyDataStream;
-use crew_store::owner_posts::{
-    self, Attachment, AttachmentFile, MAX_ATTACHMENT_BYTES, MAX_FILE_BYTES, MAX_FILES,
-};
+use crew_store::owner_posts::{self, Attachment, AttachmentFile, MAX_ATTACHMENT_BYTES, MAX_FILES};
 use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
 use std::{
@@ -19,13 +17,20 @@ use std::{
         },
     },
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 use tokio::io::AsyncWriteExt;
 
-pub(super) const BODY_LIMIT: usize = 21 * 1024 * 1024;
+pub(super) const BODY_LIMIT: usize = MAX_ATTACHMENT_BYTES + 1024 * 1024;
 const META_LIMIT: usize = super::JSON_LIMIT + 8192;
-const BUDGET: u64 = 1024 * 1024 * 1024;
+// Leave room for a full Post plus filesystem accounting and previously retained files.
+const BUDGET: u64 = 2 * 1024 * 1024 * 1024;
+const HEADER_LIMIT: usize = 64 * 1024;
+const CHUNK_LIMIT: usize = 64 * 1024;
 const MIN_ENTRY_BYTES: u64 = 4096;
 
 pub(super) struct Received {
@@ -218,7 +223,49 @@ pub(super) async fn receive(
     mut stream: BodyDataStream,
     boundary: String,
 ) -> Result<(Submission, Received), Failure> {
-    let mut form = multer::Multipart::new(&mut stream, boundary);
+    // Multer drains all immediately-ready stream chunks into its buffer before parsing.
+    // Yield between bounded chunks and limit framing reads separately from file data:
+    // an unterminated header/preamble must never grow to the 1 GiB HTTP limit.
+    let framing = Arc::new(AtomicUsize::new(HEADER_LIMIT));
+    let feed = futures_util::stream::unfold(
+        (&mut stream, axum::body::Bytes::new(), framing.clone()),
+        |(stream, mut pending, framing)| async move {
+            tokio::task::yield_now().await;
+            while pending.is_empty() {
+                match stream.next().await? {
+                    Ok(chunk) => pending = chunk,
+                    Err(error) => return Some((Err(error), (stream, pending, framing))),
+                }
+            }
+            let left = framing.load(Ordering::Relaxed);
+            let take = pending.len().min(CHUNK_LIMIT).min(left);
+            if take == 0 {
+                return Some((
+                    Err(axum::Error::new(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Multipart framing exceeds limit",
+                    ))),
+                    (stream, pending, framing),
+                ));
+            }
+            let bytes = pending.split_to(take);
+            let result = match framing.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                if left == usize::MAX {
+                    Some(left)
+                } else {
+                    left.checked_sub(bytes.len())
+                }
+            }) {
+                Ok(_) => Ok(bytes),
+                Err(_) => Err(axum::Error::new(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Multipart framing exceeds limit",
+                ))),
+            };
+            Some((result, (stream, pending, framing)))
+        },
+    );
+    let mut form = multer::Multipart::new(feed, boundary);
     let mut field = form
         .next_field()
         .await
@@ -227,6 +274,7 @@ pub(super) async fn receive(
     if field.name() != Some("meta") {
         return Err(invalid());
     }
+    framing.store(usize::MAX, Ordering::Relaxed);
     let mut meta = Vec::new();
     while let Some(chunk) = field.chunk().await.map_err(multipart_error)? {
         if meta.len() + chunk.len() > META_LIMIT {
@@ -237,11 +285,10 @@ pub(super) async fn receive(
     drop(field);
     let upload: Upload = serde_json::from_slice(&meta).map_err(|_| invalid())?;
     let declared = &upload.attachments;
-    if declared.len() > MAX_FILES || declared.iter().any(|file| file.size > MAX_FILE_BYTES) {
-        return Err(too_large());
+    if declared.len() > MAX_FILES {
+        return Err(Failure::new(413, "Attach up to 4 files."));
     }
-    let total: usize = declared.iter().map(|file| file.size).sum();
-    if total > MAX_ATTACHMENT_BYTES {
+    if !owner_posts::attachments_fit(declared.iter().map(|file| file.size)) {
         return Err(too_large());
     }
     if declared.is_empty() || declared.iter().any(|file| !file.valid()) {
@@ -281,6 +328,7 @@ pub(super) async fn receive(
     let mut files = Vec::with_capacity(declared.len());
     let mut received = 0;
     for (index, manifest) in upload.attachments.into_iter().enumerate() {
+        framing.store(HEADER_LIMIT, Ordering::Relaxed);
         let field = form
             .next_field()
             .await
@@ -289,6 +337,7 @@ pub(super) async fn receive(
         if field.name() != Some("file") {
             return Err(invalid());
         }
+        framing.store(usize::MAX, Ordering::Relaxed);
         let temporary = stage.as_ref().map(|stage| stage.0.join(index.to_string()));
         let extension = receive_file(field, &manifest, temporary.as_deref(), &mut received).await?;
         let name = owner_posts::attachment_name(index, &manifest.sha256, extension);
@@ -300,9 +349,10 @@ pub(super) async fn receive(
             path: target.join(name),
         });
     }
+    framing.store(HEADER_LIMIT, Ordering::Relaxed);
     if form.next_field().await.map_err(multipart_error)?.is_some() {
         return Err(if files.len() == MAX_FILES {
-            too_large()
+            Failure::new(413, "Attach up to 4 files.")
         } else {
             invalid()
         });
@@ -351,13 +401,12 @@ async fn receive_file(
     while let Some(chunk) = field.chunk().await.map_err(multipart_error)? {
         size += chunk.len();
         *received += chunk.len();
-        if size > MAX_FILE_BYTES || *received > MAX_ATTACHMENT_BYTES {
+        if *received > MAX_ATTACHMENT_BYTES {
             return Err(too_large());
         }
-        // A false small declaration never spends the reserved disk budget, and the
-        // actual request still hits the hard byte limits before a digest refusal.
+        // Refuse a false declaration before spending unreserved disk.
         if size > manifest.size {
-            continue;
+            return Err(invalid());
         }
         digest.update(&chunk);
         if head.len() < 12 {

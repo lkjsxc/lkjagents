@@ -3,6 +3,7 @@ import { fetchPage, LiveView } from "../api";
 import { ownerPostAvailable } from "../capabilities";
 import { h, replace } from "../dom";
 import { href } from "../nav";
+import { fileExt } from "../post-files";
 import type { MountedView, ViewEnv } from "../registry";
 import type { PostRow, PostsData, Source } from "../types";
 import { Scope, SourceLine, when } from "../ui";
@@ -112,10 +113,10 @@ function words(text: string): HTMLElement {
 function renderMessage(row: PostRow): HTMLElement {
   const mine = row.from === "owner";
   const names = mine && row.attachments?.length
-    ? h("ul", { class: "post-attachment-names", "data-post-files": "" }, ...row.attachments.map((file) => h("li", null, file.name)))
+    ? h("ul", { class: "post-attachment-names", "data-post-files": "" }, ...row.attachments.map((file) => h("li", { "data-ext": fileExt(file.name) }, file.name)))
     : null;
   return h("article", { class: "chat-msg " + (mine ? "chat-owner" : "chat-concierge"), "data-post-id": row.id, "data-post-key": row.key, "data-post-from": row.from },
     h("div", { class: "chat-bubble" }, words(row.text), names),
-    h("div", { class: "chat-meta" }, when(row.at),
+    h("div", { class: "chat-meta" }, h("span", { class: "chat-who" }, mine ? "You" : "Concierge"), when(row.at),
       mine ? h("span", { class: row.read_at ? "green" : "muted", "data-post-read": row.read_at ? "" : null }, row.read_at ? "Read by concierge" : "Sent") : null));
 }
