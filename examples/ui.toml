@@ -1,0 +1,4 @@
+listen = "127.0.0.1:8080"
+state_dir = "/absolute/path/to/private/state"
+allowed_hosts = ["127.0.0.1:8080"]
+allowed_origins = ["http://127.0.0.1:8080"]

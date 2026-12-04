@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+"""Launch a detached crew worker with the shared seat failover chain."""
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import time
+
+# The stable installed copy is only a dispatcher. Resolve the single adapter
+# pin once, then run the holder and all of its imports from that release.
+entry = Path(__file__).resolve(strict=True)
+adapter = entry.with_name("crew-adapters")
+if adapter.is_symlink():
+    target = adapter.resolve(strict=True)
+    holder = target.with_name(entry.name)
+    required = (target, holder, *(target.with_name(name) for name in (
+        "crew_seat.py", "crew_lead.py", "crew_fuel.py", "crew_claude_usage.py")))
+    if (target.name != adapter.name or target.parent == entry.parent
+            or any(not path.is_file() or path.is_symlink() for path in required)):
+        raise SystemExit("Invalid active crew holder release")
+    # Ignore inherited Python import paths; keep the selected script directory
+    # on sys.path, including when rolling back to a pre-dispatcher release.
+    os.execv(sys.executable, [sys.executable, "-E", "-s", "-B", str(holder), *sys.argv[1:]])
+if not adapter.is_file():
+    raise SystemExit("Missing crew-adapters beside holder")
+sys.path.insert(0, str(entry.parent))
+
+from crew_seat import (DEFAULT_STATE, SeatRunner, holder_import_check, install_signals,
+                       model_chain, read_policy, write_json)
+
+
+def stamp():
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def run(name, role, primary, cwd, home):
+    install_signals()
+    seat = SeatRunner(role, name=name, cwd=cwd, home=home, primary=primary)
+    status_path = home / "status.json"
+    status = {"name": name, "model": seat.primary.name, "backend": seat.primary.backend,
+              "cwd": str(cwd), "pid": os.getpid(), "state": "running", "started_at": stamp()}
+    (home / "pid").write_text(f"{os.getpid()}\n")
+    write_json(status_path, status)
+    try:
+        ok, result = seat.worker_task(home / "brief.md")
+    except Exception as error:
+        seat.log(f"worker runner failed ({error})")
+        ok, result = False, None
+    result = result or {}
+    if seat.current:
+        status.update(model=seat.current.name, backend=seat.current.backend)
+    state = "done" if ok else "failed"
+    result_status = result.get("status") or result.get("subtype") or result.get("type") or "NO_RESULT"
+    status.update(state=state, result_status=result_status, error=result.get("error") or "", finished_at=stamp())
+    write_json(status_path, status)
+    try:
+        already_reported = seat.store(
+            "SELECT 1 FROM mail WHERE id NOT LIKE 'seat-notice-%' AND json_extract(row,'$.from')=? "
+            "AND json_extract(row,'$.admitted_at')>=? LIMIT 1",
+            name, status["started_at"])
+    except sqlite3.Error:
+        already_reported = None
+    if not ok or not already_reported:
+        seat.tell(f"Worker {state} ({result_status}). See {home}/transcript.log.")
+    return 0 if ok else 1
+
+
+def main():
+    if sys.argv[1:2] == ["--daemon"]:
+        _, _, name, role, primary, cwd, home = sys.argv
+        return run(name, role, primary, Path(cwd), Path(home))
+    if len(sys.argv) != 5:
+        print(f"Usage: {sys.argv[0]} <name> <model> <cwd> <brief_file>", file=sys.stderr)
+        return 2
+    name, model, cwd, brief = sys.argv[1:]
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}", name):
+        print("Invalid worker name", file=sys.stderr)
+        return 2
+    primary = model if ":" in model else "agy:" + model
+    role = "worker:" + os.environ.get("CREW_WORKER_ROLE", "codex" if primary.startswith("codex:") else "claude")
+    try:
+        model_chain(role, primary, read_policy(os.environ.get("CREW_STATE", DEFAULT_STATE), name))
+    except (KeyError, TypeError, ValueError) as error:
+        print(f"Invalid worker model chain ({error})", file=sys.stderr)
+        return 2
+    cwd = Path(cwd).resolve(strict=True)
+    brief = Path(brief).resolve(strict=True)
+    state = Path(os.environ.get("CREW_STATE", DEFAULT_STATE)).resolve()
+    home = state / "agy-workers" / name
+    os.umask(0o077)
+    home.mkdir(mode=0o700, parents=True)
+    shutil.copyfile(brief, home / "brief.md")
+    with (home / "runner.log").open("ab") as log:
+        process = subprocess.Popen(
+            [sys.executable, "-E", "-s", "-B", str(entry), "--daemon", name, role, primary, str(cwd), str(home)],
+            cwd=cwd, stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+    print(json.dumps({"name": name, "model": model, "cwd": str(cwd), "runner_pid": process.pid, "dir": str(home)}))
+    return 0
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--check-imports"]:
+        raise SystemExit(holder_import_check(entry.parent))
+    raise SystemExit(main())

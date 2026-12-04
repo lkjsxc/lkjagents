@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "crew-browser": {
+      "command": "crew",
+      "args": ["browser", "mcp", "--browser", "local"]
+    }
+  }
+}

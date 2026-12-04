@@ -1,0 +1,22 @@
+[package]
+name = "crew-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+crew-store = { path = "../store" }
+crew-session = { path = "../session" }
+serde.workspace = true
+serde_json.workspace = true
+rusqlite.workspace = true
+chrono.workspace = true
+sha2.workspace = true
+libc.workspace = true
+
+[features]
+fixture = ["crew-store/fixture-receipts"]
+
+[[example]]
+name = "f1_driver"
+required-features = ["fixture"]

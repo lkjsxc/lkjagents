@@ -1,0 +1,77 @@
+{
+  "provenance": "Synthetic readings preserving rendered signals recorded on 2026-11-29: xhigh can show a nonsemantic Unable to load / Try again page instead of its completed turn. Text, URLs and message IDs are replaced.",
+  "defaults": {
+    "url": "https://chatgpt.com/g/g-p-0123456789abcdef0123456789abcdef/c/01234567-abcd-ef01-2345-6789abcdef01",
+    "title": "Fixture",
+    "composer": 1,
+    "user": 0,
+    "turns": 0,
+    "stop": 0,
+    "turn_state": null,
+    "reply_length": 0,
+    "reply_tail": "",
+    "statuses": [],
+    "times": [],
+    "dialogs": [],
+    "login": 0,
+    "load_error": false,
+    "latest_user_id": null
+  },
+  "cases": {
+    "rendering": {},
+    "active_without_user": {
+      "turns": 1,
+      "stop": 1,
+      "turn_state": "in_progress"
+    },
+    "active": {
+      "user": 1,
+      "turns": 1,
+      "stop": 1,
+      "turn_state": "in_progress",
+      "reply_length": 17,
+      "reply_tail": "Fixture progress."
+    },
+    "recovering": {
+      "user": 1,
+      "turns": 1,
+      "stop": 1,
+      "turn_state": "in_progress",
+      "reply_length": 17,
+      "reply_tail": "Fixture progress.",
+      "recovering": true,
+      "statuses": [
+        "Connection interrupted. Waiting for the complete answer."
+      ]
+    },
+    "recovery_without_controls": {
+      "user": 1,
+      "turns": 1,
+      "turn_state": "complete",
+      "recovering": true
+    },
+    "unknown_turn": {
+      "user": 1,
+      "turns": 1
+    },
+    "complete": {
+      "user": 1,
+      "turns": 1,
+      "turn_state": "complete",
+      "reply_length": 17,
+      "reply_tail": "Fixture complete."
+    },
+    "xhigh_load_error": {
+      "composer": 0,
+      "load_error": true
+    },
+    "xhigh_complete": {
+      "user": 1,
+      "turns": 1,
+      "turn_state": "complete",
+      "reply_length": 17,
+      "reply_tail": "Fixture complete.",
+      "latest_user_id": "xhigh-user-fixture"
+    }
+  }
+}

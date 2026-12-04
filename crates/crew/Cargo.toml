@@ -1,0 +1,24 @@
+[package]
+name = "crew"
+description = "lkjagents: durable orchestration for AI agent teams"
+repository = "https://github.com/lkjsxc/lkjagents"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+clap.workspace = true
+tokio.workspace = true
+crew-web = { path = "../web" }
+crew-observe = { path = "../observe" }
+crew-store = { path = "../store" }
+crew-records = { path = "../records" }
+crew-core = { path = "../core" }
+crew-session = { path = "../session" }
+serde_json.workspace = true
+libc.workspace=true
+
+chrono.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+sha2.workspace = true

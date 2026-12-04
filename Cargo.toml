@@ -1,0 +1,30 @@
+[workspace]
+members = ["crates/crew", "crates/records", "crates/observe", "crates/web", "crates/store", "crates/core", "crates/session"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+axum = "0.8.9"
+tokio = { version = "1.53.3", features = ["full"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.154", features = ["preserve_order", "arbitrary_precision", "raw_value"] }
+toml = "0.8.23"
+clap = { version = "4.6.7", features = ["derive"] }
+chrono = { version = "0.4.45", features = ["serde"] }
+sha2 = "0.10.9"
+rand = "0.9.5"
+futures-util = "0.3.34"
+libc = "0.2.191"
+include_dir = "0.7.4"
+url = "2.5"
+tower = { version = "0.5.3", features = ["util"] }
+http-body-util = "0.1.5"
+rusqlite = { version = "0.43.0", features = ["bundled", "backup"] }
+
+[profile.release]
+strip = true
+lto = "thin"

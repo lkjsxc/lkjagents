@@ -1,0 +1,31 @@
+#!/usr/bin/python3
+"""Run the concierge seat, or run one throwaway turn with --once TEXT."""
+import os
+from pathlib import Path
+import sys
+
+# The stable installed copy is only a dispatcher. Resolve the single adapter
+# pin once, then run the holder and all of its imports from that release.
+entry = Path(__file__).resolve(strict=True)
+adapter = entry.with_name("crew-adapters")
+if adapter.is_symlink():
+    target = adapter.resolve(strict=True)
+    holder = target.with_name(entry.name)
+    required = (target, holder, *(target.with_name(name) for name in (
+        "crew_seat.py", "crew_lead.py", "crew_fuel.py", "crew_claude_usage.py")))
+    if (target.name != adapter.name or target.parent == entry.parent
+            or any(not path.is_file() or path.is_symlink() for path in required)):
+        raise SystemExit("Invalid active crew holder release")
+    # Ignore inherited Python import paths; keep the selected script directory
+    # on sys.path, including when rolling back to a pre-dispatcher release.
+    os.execv(sys.executable, [sys.executable, "-E", "-s", "-B", str(holder), *sys.argv[1:]])
+if not adapter.is_file():
+    raise SystemExit("Missing crew-adapters beside holder")
+sys.path.insert(0, str(entry.parent))
+
+from crew_seat import holder_import_check, holder_main
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--check-imports"]:
+        raise SystemExit(holder_import_check(entry.parent))
+    raise SystemExit(holder_main("concierge"))

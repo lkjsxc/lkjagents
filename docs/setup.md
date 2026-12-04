@@ -1,0 +1,9 @@
+# lkjagents setup
+
+Follow the quickstart in the README. Core requires an absolute `CREW_STATE` owned by the current user with mode 0700. Use `examples/core.json` for a provider-free configuration. Its external lead and concierge can be read manually with `crew inbox lead` and `crew inbox concierge`; no agent is started. `crew send lead --from owner MESSAGE` submits addressed mail. `crew status` describes the current durable state.
+
+The optional UI accepts a TOML configuration (see `examples/ui.toml`). Build the UI assets before building the Rust binary, set the state directory to the running Core's directory, and choose an unused loopback port with matching host/origin entries. Do not treat host/origin guards as authentication.
+
+For native sessions, review `crates/core/src/daemon.rs`, `crates/core/src/launch.rs` and `crates/session/` for the versioned configuration contracts. Supply your own executable pins, session paths, unit permissions and private credential setup; the example intentionally enables none of these. The public release disables host-specific operational scripts rather than publishing their deployment assumptions. Do not run a provider adapter against a personal browser profile without explicit configuration and review.
+
+The source export deliberately omits the original host-specific privileged isolation script (a fail-closed placeholder is supplied). The native system-unit and detached-job paths still require an operator to adapt the example service account and credential projection. Do not enable these features until that deployment has been configured and independently tested. The optional remote browser route requires an explicit `EDGE_HOST` SSH destination and an independently installed broker. No remote browser or provider is contacted by the quickstart.
