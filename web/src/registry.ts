@@ -12,7 +12,6 @@ import { mountFiles } from "./views/files";
 import { mountLedger } from "./views/ledger";
 import { mountMail } from "./views/mail";
 import { mountMore } from "./views/more";
-import { mountPost } from "./views/post";
 import { mountQueues } from "./views/queues";
 import { mountTimeline } from "./views/timeline";
 import { mountTimers } from "./views/timers";
@@ -58,8 +57,7 @@ export const VIEWS: Record<string, ViewDef> = {
   ledger: { title: "Ledger", hint: "Every task in the migration ledger", mount: page(mountLedger) },
   timers: { title: "Timers", hint: "Due timers", mount: page(mountTimers) },
   queues: { title: "Queues", hint: "ChatGPT stream queues", mount: page(mountQueues) },
-  post: { title: "Post", hint: "Write to concierge, anytime", mount: mountPost },
-  timeline: { title: "Concierge", hint: "Messages from concierge", mount: mountTimeline },
+  timeline: { title: "Concierge", hint: "Write to and read from concierge", mount: mountTimeline },
   more: { title: "More", hint: "Board, Timers and Queues", mount: page(mountMore) },
 };
 
@@ -87,6 +85,7 @@ export function defaultRoute(tab: string): Route {
 /** The tab a route goes to: an exact id for an agent, otherwise any tab of the kind. Unknown pages go to Agents. */
 export function routeKind(route: Route): { kind: string; tab?: string } {
   if (route.page === "agent" && route.parts[0]) return { kind: "agent", tab: agentTab(route.parts[0]) };
+  if (route.page === "post") return { kind: "timeline" };
   return { kind: VIEWS[route.page] && route.page !== "agent" ? route.page : "agents" };
 }
 

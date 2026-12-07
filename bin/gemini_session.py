@@ -7,7 +7,7 @@ import re
 import time
 
 from browser_client import BrowserTab
-from browser_runtime import gemini_browser_ready, plain_extension_ready, private_dir, private_open
+from browser_runtime import automation_extension, gemini_browser_ready, plain_extension_ready, private_dir, private_open
 from browser_requests import (Attempt, DISPATCH_CLICK, dispatch_turn, observe_result,
                               request_counts as count_requests, save_result, stopped, write)
 from gemini_evidence import BROWSER_FAILURES, HEARTBEAT, ORIGINS, capture
@@ -16,7 +16,8 @@ from gemini_turn import (CONVERSATION_URL, WEB_ORIGIN, WebSlotTimeout, prompt_di
 from provider_meta import TERMINAL_PARAGRAPH, from_markdown, original, plain
 
 
-APPS = ("studio", "web")
+APPS = ("task", "web", "studio")
+WEB_APPS = ("task", "web")
 MODELS = ("neon", "hydrogen", "argon")
 REQUEST_INTERRUPTS = (*BROWSER_FAILURES, KeyboardInterrupt)
 PROVIDER_REFUSAL = re.compile(r"permission denied|not authorized|quota|resource exhausted|rate limit|"
@@ -33,7 +34,7 @@ PREVIEW_REDACTIONS = (
 
 
 def request_counts(base, date):
-    return count_requests(base, date, APPS)
+    return {**count_requests(base, date, ("studio", "web")), **count_requests(base / "task", date, ("task",))}
 
 
 def prompt_preview(prompt):
@@ -247,18 +248,27 @@ STUDIO_OBSERVE = r'''async page => {
 
 
 def run_request(run_dir, attempt, task, prepare, dispatch, observe, max_seconds, *, diagnostics=False,
-                meta_format=None, web_turn=None, progress):
+                meta_format=None, web_turn=None, web_base=None, progress):
     app = attempt.record["app"]
     browser = attempt.record["browser"]
     instance = attempt.record.get("browser_instance")
     model = attempt.record["model"]
-    exact = task.get("exact", False)
+    exact = web_turn["exact"] if web_turn is not None else task.get("exact", False)
     observe = observe.replace("__HEARTBEAT__", HEARTBEAT.replace("__ORIGIN__", json.dumps(ORIGINS[app])))
     observe = observe.replace("__CAPTURE_META__", json.dumps(bool(meta_format))).replace(
         "__TERMINAL_PARAGRAPH__", TERMINAL_PARAGRAPH)
     stage = "opening"
     dispatch_state = {}
+    route_readback = {}
     preserved = False
+
+    def save_task_evidence(result=None):
+        evidence = {"app": app, "origin": ORIGINS[app], "transport": browser, "stage": stage,
+                    "attempt": attempt.path.stem if attempt.path else None, **route_readback}
+        if result is not None:
+            evidence.update(stage=result.get("stage", stage), disposition=result["state"], click=dispatch_state,
+                            reason=result.get("reason"), completion=result.get("task_completion"))
+        write(run_dir / "02.evidence.json", evidence)
 
     def observe_turn(view):
         if view.get("submitted") or view["state"] == "readable":
@@ -296,6 +306,8 @@ def run_request(run_dir, attempt, task, prepare, dispatch, observe, max_seconds,
             if candidate := original(candidate, task["prompt"]):
                 result.update(meta=candidate, meta_turn=attempt.path.stem)
         try:
+            if app == "task":
+                save_task_evidence(result)
             saved = save_result(run_dir, model, result, exact=exact)
         except REQUEST_INTERRUPTS as error:
             if keep_tab:
@@ -309,9 +321,10 @@ def run_request(run_dir, attempt, task, prepare, dispatch, observe, max_seconds,
             tab.release_on_exit()
         if result["state"] in ("provider_refused", "provider_error", "readable"):
             attempt.mark(result["state"])
-        if diagnostics or result["state"] != "readable":
+        full_evidence = diagnostics or result["state"] != "readable"
+        if app != "task" and (full_evidence or (app == "studio" and task.get("thinking"))):
             capture(tab, run_dir, {**result, "stage": result.get("stage", stage)}, browser=browser,
-                    attempt_status=status, dispatch=dispatch_state, answer=answer)
+                    attempt_status=status, dispatch=dispatch_state, answer=answer, screenshot=full_evidence)
         return saved
 
     def run(tab, response_seconds, slot):
@@ -320,17 +333,20 @@ def run_request(run_dir, attempt, task, prepare, dispatch, observe, max_seconds,
         progress(stage)
         # Leave room for the web composer's large fill and failure cleanup.
         prepared = tab.browser(prepare.replace("__TASK__", json.dumps(task), 1),
-                               timeout=195 if app == "web" else 100)
+                               timeout=195 if app in WEB_APPS else 100)
         if prepared["state"] != "prepared":
             attempt.mark("refused")
             return prepared
 
         stage = "dispatch"
         progress(stage)
-        verify_prompt = exact or prepared.get("verify_prompt") is True
+        verify_prompt = task.get("exact", False) or prepared.get("verify_prompt") is True
         dispatch_task = {key: value for key, value in task.items() if key != "prompt" or verify_prompt}
-        if app == "web" and verify_prompt:
+        if app in WEB_APPS and verify_prompt:
             dispatch_task["exact"] = True
+        if app == "task":
+            route_readback.update(prepared["route"])
+            dispatch_task["route"] = route_readback
         turn = dispatch.replace("__DISPATCH__", DISPATCH_CLICK).replace(
             "__TASK__", json.dumps({**dispatch_task, "url": prepared["url"]}), 1)
         # A broker exit can race the click reply, so persist the lease before sending.
@@ -339,14 +355,17 @@ def run_request(run_dir, attempt, task, prepare, dispatch, observe, max_seconds,
         if web_turn is not None:
             web_turn["attempt"] = attempt.path.stem
             save_turn(run_dir, web_turn)
+        if app == "task":
+            save_task_evidence()
         dispatch_state = dispatch_turn(tab, turn)
         if dispatch_state["state"] == "refused":
             attempt.mark("refused")
             return dispatch_state
         stage = "response"
         progress(stage)
+        provider = "Gemini Web Task" if app == "task" else f"Gemini {app}"
         result = observe_result(tab, observe, time.monotonic() + response_seconds, attempt,
-                                provider=f"Gemini {app}", on_view=observe_turn)
+                                provider=provider, on_view=observe_turn)
         if result["state"] == "provider_error" and PROVIDER_REFUSAL.search(result["reason"]):
             result["state"] = "provider_refused"
         if result["state"] in ("provider_refused", "provider_error"):
@@ -356,15 +375,20 @@ def run_request(run_dir, attempt, task, prepare, dispatch, observe, max_seconds,
     def failure(error):
         if attempt.status is None:
             attempt.mark("refused")
-        return {"state": "interrupted" if isinstance(error, KeyboardInterrupt) else "runtime_error",
-                "stage": stage, "error": type(error).__name__}
+        result = {"state": "interrupted" if isinstance(error, KeyboardInterrupt) else "runtime_error",
+                  "stage": stage, "error": type(error).__name__}
+        if app == "task":
+            result["reason"] = str(error)[:1000]
+        return result
 
-    admission = (web_slot(attempt.base, time.monotonic() + max_seconds)
-                 if app == "web" else nullcontext((max_seconds, None)))
+    admission = (web_slot(web_base, time.monotonic() + max_seconds)
+                 if app in WEB_APPS else nullcontext((max_seconds, None)))
     try:
         with admission as (response_seconds, slot):
-            with BrowserTab(front=browser == "remote", browser=browser, client="crew-gemini",
-                            studio=app == "studio", keep_active=app == "web", instance=instance) as tab:
+            extension = automation_extension(writer=True) if app == "task" else nullcontext(None)
+            with extension as env, BrowserTab(front=browser == "remote", browser=browser, client="crew-gemini",
+                                              studio=app == "studio", keep_active=app in WEB_APPS,
+                                              instance=instance, **({"env": env} if env else {})) as tab:
                 try:
                     result = run(tab, response_seconds, slot)
                 except REQUEST_INTERRUPTS as error:
@@ -382,11 +406,13 @@ def run_request(run_dir, attempt, task, prepare, dispatch, observe, max_seconds,
 
 def request(app, model, prompt, run_dir, *, base, max_seconds, browser, thinking=None, visibility=None,
             diagnostics=False, meta_format=None, exact=False, brief_source=None, parent=None):
-    attempt = Attempt(base, app, model, browser)
+    if app == "task" and browser not in ("local", "local-extension"):
+        raise ValueError("Gemini Web Task requires the primary local Chrome extension")
+    attempt = Attempt(base / "task" if app == "task" else base, app, model, browser)
     observation = {"app": app, "model": model, "at": datetime.now(timezone.utc).isoformat(),
                    "prompt": prompt_preview(prompt), "parent": parent}
     if browser == "local":
-        if not plain_extension_ready() and gemini_browser_ready():
+        if app != "task" and not plain_extension_ready() and gemini_browser_ready():
             observation["browser_instance"] = attempt.record["browser_instance"] = "gemini"
         else:
             attempt.record["browser"] = "local-extension"
@@ -402,12 +428,12 @@ def request(app, model, prompt, run_dir, *, base, max_seconds, browser, thinking
         progress("opening")
         return request_turn(app, model, prompt, run_dir, max_seconds, attempt, progress,
                             thinking=thinking, visibility=visibility, diagnostics=diagnostics,
-                            meta_format=meta_format, exact=exact, brief_source=brief_source)
+                            meta_format=meta_format, exact=exact, brief_source=brief_source, base=base)
 
 
 def request_turn(app, model, prompt, run_dir, max_seconds, attempt, progress, *, thinking, visibility,
-                 diagnostics, meta_format, exact, brief_source):
-    if app == "web":
+                 diagnostics, meta_format, exact, brief_source, base):
+    if app in WEB_APPS:
         from gemini_web import WEB_DISPATCH, WEB_OBSERVE, WEB_PREPARE
 
         prompt_match = {"origin": WEB_ORIGIN, "prompt_sha256": prompt_digest(prompt)}
@@ -417,13 +443,22 @@ def request_turn(app, model, prompt, run_dir, max_seconds, attempt, progress, *,
             web_turn["browser_instance"] = instance
         if brief_source is not None:
             web_turn["source"] = brief_source
-        observe = WEB_OBSERVE.replace("__MODEL__", json.dumps(model), 1).replace(
-            "__EXACT__", json.dumps(exact), 1).replace("__BRIEFING__", json.dumps(meta_format == "brief"), 1).replace(
-            "__TURN__", json.dumps(prompt_match), 1)
+        task = {"model": model, "prompt": prompt, "exact": exact}
+        if app == "task":
+            from gemini_task import TASK_OBSERVE
+
+            web_turn["route"] = "task"
+            task.update(task_mode=True, exact=True, required_thinking=thinking)
+            observe = TASK_OBSERVE.replace("__TURN__", json.dumps({**prompt_match, "model": model, "exact": exact,
+                                                                 "brief": meta_format == "brief"}), 1)
+        else:
+            observe = WEB_OBSERVE.replace("__MODEL__", json.dumps(model), 1).replace(
+                "__EXACT__", json.dumps(exact), 1).replace("__BRIEFING__", json.dumps(meta_format == "brief"), 1).replace(
+                "__TURN__", json.dumps(prompt_match), 1)
         with turn_lock(run_dir):
-            return run_request(run_dir, attempt, {"model": model, "prompt": prompt, "exact": exact}, WEB_PREPARE,
-                               WEB_DISPATCH, observe, max_seconds, diagnostics=diagnostics, meta_format=meta_format,
-                               web_turn=web_turn, progress=progress)
+            return run_request(run_dir, attempt, task, WEB_PREPARE, WEB_DISPATCH, observe, max_seconds,
+                               diagnostics=diagnostics, meta_format=meta_format, web_turn=web_turn, web_base=base,
+                               progress=progress)
     task = {"id": "gemini-4-" + model, "label": "Gemini 4 " + model.capitalize(), "prompt": prompt,
             "thinking": thinking, "visibility": visibility}
     return run_request(run_dir, attempt, task, STUDIO_PREPARE, STUDIO_DISPATCH, STUDIO_OBSERVE, max_seconds,

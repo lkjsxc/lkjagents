@@ -39,7 +39,8 @@ fn hash(value: &str) -> String {
 pub(crate) fn key(id: &str) -> String {
     format!("mail-output:{id}")
 }
-fn addressable(c: &rusqlite::Connection, recipient: &str) -> Result<bool> {
+/// Whether the caller can read its mail through the local inbox right now.
+pub fn addressable(c: &rusqlite::Connection, recipient: &str) -> Result<bool> {
     if recipient == "concierge" {
         // A concierge in an external holder reads its mail here.
         return db(c.query_row("SELECT EXISTS(SELECT 1 FROM principals WHERE name='concierge' AND kind='resident' AND state='live')

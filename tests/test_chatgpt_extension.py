@@ -23,6 +23,12 @@ spec = importlib.util.spec_from_file_location("chatgpt", ROOT / "browser/chatgpt
 chatgpt = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(chatgpt)
 
+SUBMIT_FIXTURE_JS = """async page => {
+  const submit = """ + chatgpt.SUBMIT_JS + """;
+  const first = JSON.parse(await submit(page));
+  return first.checkpoint ? submit(page, first.checkpoint) : JSON.stringify(first);
+}"""
+
 import browser_pair
 import browser_runtime
 import browser_transport
@@ -72,7 +78,7 @@ class ExampleProjectDraftTests(unittest.TestCase):
                                        message="new prompt", again=False, browser="local-extension")
                 attempts = []
 
-                def session(code, timeout, browser, *, before_action, mode):
+                def session(code, timeout, browser, *, before_action, mode, **kwargs):
                     before_action()
                     attempts.append(code)
                     if len(attempts) == 1:
@@ -103,7 +109,7 @@ class ExampleProjectDraftTests(unittest.TestCase):
                 args = SimpleNamespace(project="example-project", mode="project", label="fixture", url=self.url,
                                        message="new prompt", again=False, browser="local-extension")
 
-                def session(code, timeout, browser, *, before_action, mode):
+                def session(code, timeout, browser, *, before_action, mode, **kwargs):
                     before_action()
                     return {"sent": False, "why": "preserve composer draft",
                             "draft": {"url": self.project_url, "text": "private fixture"}}, None
@@ -127,9 +133,14 @@ class XhighBrowserTests(unittest.TestCase):
 const fs = require('node:fs');
 const { chromium } = require(process.env.CREW_TEST_MCP_MODULES + '/playwright');
 (async () => {
-    const browser = await chromium.launch({executablePath: process.env.CREW_TEST_CHROME});
+    const browser = await chromium.launch({executablePath: process.env.CREW_TEST_CHROME,
+        args: ['--disable-background-networking']});
     try {
-        console.log(JSON.stringify(await eval(fs.readFileSync(0, 'utf8'))(await browser.newPage())));
+        const page = await browser.newPage({offline: true, serviceWorkers: 'block'});
+        // Tests explicitly fulfill their synthetic routes. An unmatched
+        // request must never reach a provider or the owner's browser.
+        await page.route('**/*', route => route.abort());
+        console.log(JSON.stringify(await eval(fs.readFileSync(0, 'utf8'))(page)));
     } finally {
         await browser.close();
     }
@@ -530,7 +541,7 @@ return results;
   MUTATION;
 </script>
 """
-        submit = chatgpt.SUBMIT_JS.replace("%FIND%", chatgpt.FIND_JS).replace("%READ%", chatgpt.READ_JS).replace(
+        submit = SUBMIT_FIXTURE_JS.replace("%FIND%", chatgpt.FIND_JS).replace("%READ%", chatgpt.READ_JS).replace(
             "__PARAMS__", json.dumps({"mode": "xhigh", "message": "Synthetic prompt"})
         )
         pages = [fixture.replace("MUTATION", mutation) for mutation, _ in cases]
@@ -629,7 +640,7 @@ return results;
              "could not reverify Extra High (極高) before sending: expected Extra High at slider position 3"),
             ("", fast, fast, True, False, False, "thinking level changed just before sending (a draft may remain)"),
         ]
-        submit = chatgpt.SUBMIT_JS.replace("%FIND%", chatgpt.FIND_JS).replace("%READ%", chatgpt.READ_JS).replace(
+        submit = SUBMIT_FIXTURE_JS.replace("%FIND%", chatgpt.FIND_JS).replace("%READ%", chatgpt.READ_JS).replace(
             "__PARAMS__", json.dumps({"mode": "xhigh", "message": message})
         )
         pages = [[fixture.replace("MUTATION", mutation).replace("TRANSCRIPT", transcript), saved, at_click]
@@ -1017,7 +1028,7 @@ return {restored, final: await page.evaluate(() => readPicker())};
         pages = [[fixture.replace("CONVERSATION", json.dumps(conversation))
                   .replace("TRANSCRIPT", json.dumps(transcript)).replace("ON_MOVE", move)
                   .replace("ON_TYPE", typed), at_click] for move, typed, at_click, *_ in cases]
-        submit = chatgpt.SUBMIT_JS.replace("%FIND%", chatgpt.FIND_JS).replace("%READ%", chatgpt.READ_JS).replace(
+        submit = SUBMIT_FIXTURE_JS.replace("%FIND%", chatgpt.FIND_JS).replace("%READ%", chatgpt.READ_JS).replace(
             "__PARAMS__", json.dumps({"mode": "project", "project": "example-project", "message": message})
         )
         results = self.evaluate(f"""const submit = {submit}; const pages = {json.dumps(pages)};
@@ -1081,7 +1092,7 @@ return results;
         submissions = []
         for draft, saved, _ in cases:
             params = {"mode": "project", "message": "new request", **saved}
-            code = chatgpt.SUBMIT_JS.replace("%FIND%", chatgpt.FIND_JS).replace("%READ%", chatgpt.READ_JS)
+            code = SUBMIT_FIXTURE_JS.replace("%FIND%", chatgpt.FIND_JS).replace("%READ%", chatgpt.READ_JS)
             submissions.append(f"[{json.dumps(fixture.replace('DRAFT', draft))}, {code.replace('__PARAMS__', json.dumps(params))}]")
         results = self.evaluate(f"const cases = [{','.join(submissions)}];" + """
 let html;
@@ -1158,7 +1169,7 @@ return [first.draft, before, changed.why, preserved, succeeded.sent, await read(
         old = "Open https://example.test/old then proceed"
         new = "Open https://example.test/new then proceed"
         base = {"mode": "project", "message": new}
-        code = chatgpt.SUBMIT_JS.replace("%FIND%", chatgpt.FIND_JS).replace("%READ%", chatgpt.READ_JS)
+        code = SUBMIT_FIXTURE_JS.replace("%FIND%", chatgpt.FIND_JS).replace("%READ%", chatgpt.READ_JS)
         probe = code.replace("__PARAMS__", json.dumps(base))
         replace = code.replace("__PARAMS__", json.dumps({**base, "savedDraft": {"text": old, "url": "https://chatgpt.com/"}}))
         fixture = """<main><form data-chatgpt-composer>
@@ -1363,13 +1374,10 @@ class EdgeCleanupTests(unittest.TestCase):
                          ["browser_run_code_unsafe", "close", "browser_close"])
         self.assertFalse(self.pending.exists())
 
-    def test_checked_in_remote_wrapper_stops_before_token_lookup(self):
-        self.pause.touch()
-        result = subprocess.run(["bash", str(ROOT / "browser/edge-mcp.remote")],
-                                env={**os.environ, "HOME": str(self.home)}, text=True, capture_output=True)
-        self.assertEqual(result.returncode, 3)
-        self.assertIn("opening paused", result.stderr)
-        self.assertTrue(self.pause.is_file())
+    def test_remote_browser_requires_an_explicit_destination(self):
+        with patch.dict(os.environ, {"CREW_STATE": str(self.state)}, clear=True):
+            with self.assertRaisesRegex(ValueError, "EDGE_HOST"):
+                browser_transport.command("remote")
 
     def test_local_marker_stops_edge_transport_before_ssh(self):
         env = {"CREW_STATE": str(self.state), "CREW_BROWSER": "remote", "EDGE_HOST": "remote"}
@@ -1399,7 +1407,7 @@ class SendGuardTests(unittest.TestCase):
                                     browser="local-extension", again=False)
 
     def test_interrupt_after_dispatch_blocks_the_same_prompt_even_with_again(self):
-        def interrupted(*_, before_action, mode):
+        def interrupted(*_, before_action, mode, **kwargs):
             before_action()
             raise KeyboardInterrupt
 
@@ -1418,7 +1426,7 @@ class SendGuardTests(unittest.TestCase):
         self.assertFalse(chatgpt.pending_send("submit", self.args.message).exists())
 
     def test_confirmed_pre_send_refusal_releases_the_guard(self):
-        def refused(*_, before_action, mode):
+        def refused(*_, before_action, mode, **kwargs):
             before_action()
             return {"ok": False, "sent": False, "why": "fixture"}, None
 
@@ -1428,7 +1436,7 @@ class SendGuardTests(unittest.TestCase):
         self.assertFalse(chatgpt.pending_send("submit", self.args.message).exists())
 
     def test_missing_send_proof_does_not_release_the_guard(self):
-        def unreadable(*_, before_action, mode):
+        def unreadable(*_, before_action, mode, **kwargs):
             before_action()
             return {"ok": False, "why": "fixture"}, None
 
@@ -1437,12 +1445,28 @@ class SendGuardTests(unittest.TestCase):
         self.assertNotIn("sent", json.loads(self.output.getvalue()))
         self.assertTrue(chatgpt.pending_send("submit", self.args.message).exists())
 
+    def test_project_send_records_verified_pro_selection(self):
+        self.args.mode = "project"
+
+        def sent(*_, before_action, **kwargs):
+            before_action()
+            return {
+                "ok": True, "sent": "clicked", "url": ExampleProjectDraftTests.url,
+                "selection": {"model": "Latest", "effort": "Pro"},
+            }, None
+
+        with patch.object(chatgpt, "session", side_effect=sent):
+            self.assertEqual(chatgpt.submit(self.args), 0)
+        row, = chatgpt.recorded()
+        self.assertEqual((row["mode"], row["model"], row["thinking_level"]), ("project", "Latest", "Pro"))
+        self.assertNotIn("meta_requested", row)
+
     def test_verified_research_send_uses_the_separate_counter(self):
         self.args.project = None
         self.args.mode = "xhigh"
         url = "https://chatgpt.com/c/01234567-abcd-ef01-2345-6789abcdef01"
 
-        def sent(code, *_, before_action, mode):
+        def sent(code, *_, before_action, mode, **kwargs):
             self.assertIn('"mode": "xhigh"', code)
             self.assertIn("embedded prompts out of META.", code)
             before_action()
@@ -1467,7 +1491,7 @@ class SendGuardTests(unittest.TestCase):
         self.args.mode = "xhigh"
         url = "https://chatgpt.com/c/01234567-abcd-ef01-2345-6789abcdef01"
 
-        def missing_selection(*_, before_action, mode):
+        def missing_selection(*_, before_action, mode, **kwargs):
             before_action()
             return {"ok": True, "sent": "clicked", "url": url}, None
 
@@ -1484,7 +1508,7 @@ class SendGuardTests(unittest.TestCase):
         self.args.mode = "xhigh"
         self.args.url = "https://chatgpt.com/c/01234567-abcd-ef01-2345-6789abcdef01"
 
-        def uncertain(*_, before_action, mode):
+        def uncertain(*_, before_action, mode, **kwargs):
             before_action()
             return {"ok": False, "sent": "clicked", "url": self.args.url}, None
 
@@ -1630,7 +1654,8 @@ class SendGuardTests(unittest.TestCase):
         with Resident(Path(chatgpt.OUT)/"watch-state") as core:
             crew=runpy.run_path(str(ROOT/"bin/crew-adapters"))["main"].__globals__
             url="https://chatgpt.com/c/01234567-abcd-ef01-2345-6789abcdef01"
-            stream={"url":url,"mode":"xhigh","state":"working","browser":"local","parent":"lead"}
+            stream={"url":url,"mode":"xhigh","state":"working","browser":"local","parent":"lead",
+                    "tracking_id":"fixture-conversation"}
             complete={"ok":True,"state":"stopped","turn_state":"complete","url":url,
                       "research_complete":True,"meta_label":"fixture","meta":"Group similar tasks."}
             core.seed_streams({"fixture":stream})
@@ -1642,6 +1667,7 @@ class SendGuardTests(unittest.TestCase):
                     crew["watch_streams"]([])
             message,=core.mail()
             self.assertEqual(message["from"],"chatgpt:fixture")
+            self.assertEqual(message["sender_conversation"],"fixture-conversation")
             self.assertEqual(core.sql("SELECT delivery FROM mail WHERE id=?", (message["id"],)), [("admitted",)])
             self.assertEqual(check.call_args.args[0],["status","--url",url,"--label","fixture","--mode","xhigh","--collect-meta"])
             self.assertEqual(core.sql("SELECT count(*) FROM events WHERE kind='research_complete'")[0][0],1)
@@ -1718,13 +1744,12 @@ class TrackTests(unittest.TestCase):
 
         crew = runpy.run_path(str(ROOT / "bin/crew-adapters"))["main"].__globals__
         output = io.StringIO()
-        with patch.dict(crew, chatgpt_check=Mock(return_value={"ok": True, **readback})), \
+        with patch.dict(crew, chatgpt_check=Mock(return_value={"ok": True, "prompt_sha256": fingerprint, **readback})), \
              contextlib.redirect_stdout(output):
             crew["cmd_chatgpt"](["reconcile", "research"])
             crew["chatgpt_check"].assert_called_once_with(
                 ["reconcile", "--launch", launch, "--label", "research", "--mode", "xhigh",
-                 "--url", self.standalone, "--prompt-sha256", fingerprint,
-                 "--message", "You are crew member chatgpt:research. Review this fixture."],
+                 "--url", self.standalone, "--prompt-sha256", fingerprint],
                 timeout=430, browser="local-extension")
         self.assertEqual(json.loads(output.getvalue())["outcome"], "stream_reconciled")
         row = self.core.streams()["research"]
@@ -1794,7 +1819,7 @@ if sys.argv[1] == "watch:owned":
         self.assertEqual(self.core.callback("stream-result", uncertain)["stage"], original["stage"])
         self.assertFalse(self.core.callback("stream-dispatch", {"launch": launch})["permit"])
 
-    def test_submit_names_only_the_verified_live_blocker(self):
+    def test_submit_distinguishes_verified_and_suspect_working_blockers(self):
         self.core.seed_meta("snapshot:capacity.json", {"xhigh": 1})
         self.core.seed_streams({
             "live-fixture": {"mode": "xhigh", "url": self.standalone, "state": "working",
@@ -1811,9 +1836,11 @@ if sys.argv[1] == "watch:owned":
             self.assertEqual(crew["cmd_chatgpt"](["submit", "another", "--mode", "xhigh", "--prompt", str(prompt)]), 1)
             crew["chatgpt_run"].assert_not_called()
         result = json.loads(output.getvalue())
-        self.assertEqual([entry["name"] for entry in result["blockers"]], ["live-fixture"])
+        self.assertEqual(
+            [(entry["name"], entry["reason"]) for entry in result["blockers"]],
+            [("live-fixture", "verified_live"), ("stale-fixture", "suspect_working")],
+        )
         self.assertIn("live-fixture (provider confirmed a running turn)", result["why"])
-        self.assertNotIn("stale-fixture", result["why"])
 
 
 
@@ -1875,6 +1902,7 @@ class WatchResumeTests(unittest.TestCase):
         for prompt in (message, (ROOT / "charters/chatgpt.md").read_text()):
             self.assertNotIn("crew inbox", prompt)
         record = self.read()
+        self.assertIn(record["tracking_id"], message)
         self.assertEqual((record["url"], record["state"], record["continuations"], [row["url"] for row in record["history"]]),
                          (self.new_url, "working", 1, [self.old_url]))
 

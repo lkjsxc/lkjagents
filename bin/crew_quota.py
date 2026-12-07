@@ -185,8 +185,9 @@ def ledger_rows(state, chatgpt_log, day, now):
             metrics = dict(sent=sent, unconfirmed=unconfirmed)
             usage = f"{sent} sent · {unconfirmed} unconfirmed"
         rows.append(row(title, CHATGPT_SOURCE, usage, timestamp(observed.get(key)), now, metrics=metrics))
-    for ledger, apps in (("gemini", {"studio": "AI Studio", "web": "Gemini web"}),
-                         ("mistral", {"web": "Mistral Le Chat"})):
+    for ledger, apps in (("gemini", {"studio": "AI Studio", "web": "Gemini Web Chat"}),
+                         ("gemini/task", {"task": "Gemini Web Task"}),
+                         ("mistral", {"web": "Mistral Le Chat", "vibe": "Mistral Vibe CLI"})):
         observed, counts = {}, {}
         folder = state / ledger
         try:
@@ -198,7 +199,7 @@ def ledger_rows(state, chatgpt_log, day, now):
             metrics = counts.get(app)
             usage = ("{attempts} attempts · {dispatch_unconfirmed} unconfirmed · "
                      "{provider_refused} provider refusals · {provider_error} other provider errors · "
-                     "{refused} refused before click").format(**metrics) if metrics is not None else "Ledger unavailable"
+                     "{refused} refused before dispatch").format(**metrics) if metrics is not None else "Ledger unavailable"
             source = f"Crew dispatch ledger · {ledger}/attempts"
             rows.append(row(title, source, usage, timestamp(observed.get(app)), now, metrics=metrics))
     return rows

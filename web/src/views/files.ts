@@ -89,6 +89,7 @@ export function mountFiles(ctx: PageContext): PageHandle {
   let needle = "";
   let sort: "folder" | "recent" = "folder";
   let open: { root: FileRoot; path: string } | null = null;
+  let browsing = !isFileRoot(ctx.route.parts[0]) || ctx.route.parts.length < 2;
 
   const seg = (value: FileRoot | null, label: string) => h("button", { type: "button", class: "seg", "data-files-root": value ?? "all" }, label);
   const roots = h("div", { class: "segmented", role: "group", "aria-label": "Root" }, seg(null, "All"), ...FILE_ROOTS.map((r) => seg(r, r === "reports" ? "Reports" : "tmp")));
@@ -343,11 +344,14 @@ export function mountFiles(ctx: PageContext): PageHandle {
     const nextNeedle = route.params.get("q") ?? "";
     const [r, ...rest] = route.parts;
     const nextOpen = isFileRoot(r) && rest.length ? { root: r, path: rest.join("/") } : null;
-    const relist = nextRoot !== rootFilter || files.length === 0 && !loading;
+    if (!nextOpen) browsing = true;
+    const relist = browsing && (nextRoot !== rootFilter || files.length === 0 && !loading);
     rootFilter = nextRoot;
     if (nextNeedle !== needle) { needle = nextNeedle; filter.value = needle; }
     const changed = nextOpen?.root !== open?.root || nextOpen?.path !== open?.path;
     open = nextOpen;
+    page.classList.toggle("files-reader-only", !browsing);
+    back.toggleAttribute("data-open-tab", !browsing);
     if (relist) void load(true);
     else render();
     if (!open) {

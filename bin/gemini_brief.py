@@ -18,7 +18,9 @@ def briefing_prompt(prompt, *, instruction="Answer all the questions in this pac
         f'"summary" is one line of up to {SUMMARY_LIMIT} characters for the agent making the decision. '
         'Put the answers, rationale, evidence and caveats in "details", as a Markdown string. '
         "Return the JSON object inside a single fenced ```json code block, without surrounding prose. "
-        "Use valid JSON string escapes for quotes, backslashes and newlines.\n\n" + prompt
+        "Use valid JSON string escapes for quotes, backslashes and newlines. "
+        r'For example, Markdown A \| B must be encoded as JSON "A \\| B" (not "A \| B").'
+        "\n\n" + prompt
     )
 
 
@@ -89,7 +91,7 @@ def parse_brief(answer, *, packet_sha256=None, unique_keys=False):
     try:
         try:
             brief = json.loads(fence[1] if fence else raw,
-                               object_pairs_hook=distinct_keys if unique_keys or packet_sha256 is not None else None)
+                               object_pairs_hook=distinct_keys)
         except json.JSONDecodeError:
             if fence or unique_keys or packet_sha256 is not None:
                 raise
@@ -123,7 +125,6 @@ def save_brief(run_dir, *, app=None, source=None, packet_sha256=None):
     else:
         answer = read_bytes(path, MAX_EXACT_ANSWER).decode("utf-8")
     brief = parse_brief(answer, packet_sha256=packet_sha256)
-    brief["details"] = brief["details"].strip()
     if app is not None:
         brief["app"] = app
     if source is not None:

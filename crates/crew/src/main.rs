@@ -7,7 +7,10 @@ mod operations;
 use clap::{ArgGroup, Parser, Subcommand, ValueEnum};
 use std::{net::SocketAddr, path::PathBuf};
 #[derive(Parser)]
-#[command(name = "crew", about = "lkjagents: durable orchestration for AI agent teams")]
+#[command(
+    name = "crew",
+    about = "lkjagents: durable orchestration for AI agent teams"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -58,6 +61,9 @@ enum Command {
         text: Vec<String>,
         #[arg(long)]
         from: Option<String>,
+        /// Conversation identity from the ChatGPT prompt.
+        #[arg(long)]
+        conversation: Option<String>,
         #[arg(long)]
         id: Option<String>,
         #[arg(long)]
@@ -466,6 +472,7 @@ fn send(
     id: Option<String>,
     task: Option<String>,
     kind: MailKind,
+    conversation: Option<&str>,
 ) -> i32 {
     use std::io::Read;
     let action = || -> Result<serde_json::Value, String> {
@@ -491,7 +498,7 @@ fn send(
             let mut result = operations::request(
                 serde_json::json!({
                     "op":"stream_mail_send","mail_id":id,"to":recipient,"from":from,"text":text,
-                    "task_id":task,"kind":crew_store::mail::Kind::from(kind)
+                    "task_id":task,"kind":crew_store::mail::Kind::from(kind),"sender_conversation":conversation
                 }),
                 Some(request_id),
             )?;
@@ -512,6 +519,7 @@ fn send(
             task.as_deref(),
             crew_store::clock::Clock::System.now_ms(),
             kind.into(),
+            conversation,
         )
         .map_err(|error| error.reason)
     };
@@ -661,6 +669,7 @@ async fn run_cli(command: Command) {
             recipient,
             text,
             from,
+            conversation,
             id,
             task,
             kind,
@@ -669,13 +678,16 @@ async fn run_cli(command: Command) {
                 Ok(text) => text,
                 Err(reason) => std::process::exit(metadata_result(Err(reason))),
             };
+            let from = from.unwrap_or_else(operations::whoami);
+            let conversation = operations::conversation_binding(&from, conversation);
             std::process::exit(send(
                 &recipient,
                 &text,
-                &from.unwrap_or_else(operations::whoami),
+                &from,
                 id,
                 task,
                 kind,
+                conversation.as_deref(),
             ))
         }
         Command::Feed => std::process::exit(feed()),
@@ -801,8 +813,12 @@ async fn ui_tabs(config: Option<PathBuf>, command: WebCommand) -> Result<(), (i3
 async fn run(path: PathBuf, check: bool) -> Result<(), (i32, String)> {
     use crew_web::dto::Source;
     let config = crew_web::dto::Config::load(&path).map_err(|e| (2, e))?;
-    let observer =
-        crew_observe::StoreObserver::open(config.clone(), !check).map_err(|e| (1, e.message))?;
+    let observer = crew_observe::StoreObserver::open_with_lock_waits(
+        config.clone(),
+        !check,
+        lock::roster_waits,
+    )
+    .map_err(|e| (1, e.message))?;
     if check {
         println!("{}", observer.health());
         return Ok(());

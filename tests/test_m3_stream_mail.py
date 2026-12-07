@@ -86,6 +86,20 @@ class StreamMailTests(unittest.TestCase):
         self.core.start()
         self.enable()
 
+    def test_completion_does_not_require_inbox_of_already_completed_stream(self):
+        self.send(text="Continue after the reported turn.")
+        refused = self.core.run("inbox", "chatgpt:fixture", ok=False)
+        self.assertEqual(json.loads(refused.stderr)["reason"], "recipient_unaddressable")
+        done = self.core.run("done", "--from", "chatgpt:fixture", "--conversation", "original", "Previous work finished.")
+        self.assertEqual(done["outcome"], "done")
+        self.assertFalse(done["forced"])
+        self.assertEqual(self.row()["state"], "done")
+        self.assertEqual(self.core.sql("SELECT read_at,delivery FROM mail WHERE id='mail-1'"),
+                         [(None, "admitted")])
+        # Do not acknowledge or lose the new assignment: the watcher can still
+        # deliver the unread parent message to the next turn.
+        self.assertIn("Continue after the reported turn.", self.grant()["message"])
+
     def test_done_stream_batches_mail_once_in_the_same_conversation(self):
         first = self.send(text="First request\nwith a second line.")
         second = self.send("mail-2", "Second request.")
@@ -105,6 +119,176 @@ class StreamMailTests(unittest.TestCase):
         self.assertEqual(self.row()["mail_turns"], 1)
         self.assertEqual(self.core.sql("SELECT count(*) FROM mail WHERE read_at IS NOT NULL"), [(2,)])
         self.assertFalse(self.prepare()["handled"])
+
+    def test_provider_notice_deduplicates_status_and_refused_reply_across_restart(self):
+        # Synthetic provider boundary; no browser or live account.
+        self.send()
+        text = "GPT-6 Pro usage limit reached. Your limit resets at 9:00 PM."
+        notice = {"kind": "pro_usage_limit", "scope": "GPT-6 Pro",
+                  "reset": "Your limit resets at 9:00 PM.", "reset_window": "9:00pm",
+                  "relative_reset": False, "text": text, "observed_at": now()}
+
+        def notices():
+            return self.core.sql(
+                "SELECT recipient,json_extract(row,'$.kind'),delivery,json_extract(row,'$.text') "
+                "FROM mail WHERE json_extract(row,'$.text') LIKE 'ChatGPT provider notice (%'")
+
+        self.prepare(self.observation(ok=False, provider_notices=[notice]))
+        first = notices()
+        self.assertEqual(len(first), 1)
+        self.assertEqual(first[0][:3], ("concierge", "question", "admitted"))
+        self.assertIn(notice["reset"], first[0][3])
+        grant = self.grant()
+        refusal = self.call("stream-mail-result", name="fixture", action_id=grant["action_id"],
+                            result={"ok": False, "sent": False, "url": URL,
+                                    "why": "a notice near the composer", "provider_notices": [notice]})
+        self.assertEqual(refusal["stage"], "refused")
+        self.assertEqual(notices(), first)
+        self.assertEqual(self.core.sql("SELECT read_at FROM mail WHERE id='mail-1'"), [(None,)])
+        self.restart()
+        self.prepare(self.observation(ok=False, provider_notices=[notice]))
+        self.assertEqual(notices(), first)
+
+    def seed_legacy_job_mail(self, identity="job:fixture", *, sender="core", kind="done"):
+        """Pre-fix Core stored job completion as an ordinary prompt-route mail."""
+        message = "Detached job fixture finished (exit 0). Log: /fixture/output.log"
+        row = {"id": identity, "from": sender, "to": "chatgpt:fixture", "text": message,
+               "kind": kind, "delivery_route": "chatgpt_prompt", "stream_lifetime": "original",
+               "stream_url": URL}
+        self.core.sql("INSERT INTO mail(id,recipient,row,body_hash,delivery) VALUES(?,?,?,?, 'admitted')",
+                      (identity, "chatgpt:fixture", json.dumps(row), hashlib.sha256(message.encode()).hexdigest()),
+                      write=True)
+
+    def assert_done_without_recovery(self):
+        self.assertEqual(self.row()["state"], "done")
+        self.assertEqual(self.row()["summary"], "Work complete.")
+        self.assertEqual(self.core.sql("SELECT state FROM principals WHERE name='chatgpt:fixture'"), [("done",)])
+        for _ in range(2):
+            result = self.call("stream-observe", name="fixture", tracking_id=self.row()["tracking_id"],
+                               observation=self.observation(), watch=True)
+            self.assertIsNone(result["action"])
+            self.assertEqual(result["state"], "done")
+
+    def test_done_job_and_fyi_mail_stay_in_inbox_across_restart(self):
+        self.update(summary="Work complete.")
+        self.seed_legacy_job_mail()
+        self.core.run("send", "chatgpt:fixture", "Progress note only.", "--id", "fyi-1", "--from", "lead", "--kind", "fyi")
+        self.assertFalse(self.prepare()["handled"])
+        self.assert_done_without_recovery()
+        self.restart()
+        self.assertFalse(self.prepare(self.observation())["handled"])
+        self.assert_done_without_recovery()
+        self.assertEqual(self.core.sql("SELECT count(*) FROM meta WHERE key GLOB 'stream-continuation:*'"), [(0,)])
+        self.assertEqual(self.core.sql("SELECT id, json_extract(row,'$.delivery_route'), read_at FROM mail ORDER BY id"),
+                         [("fyi-1", "inbox", None), ("job:fixture", "inbox", None)])
+        # The local inbox intentionally accepts only working streams. A real
+        # new instruction, not a notification, reopens it and makes the
+        # retained job result and FYI available to that next turn.
+        refused = self.core.run("inbox", "chatgpt:fixture", ok=False)
+        self.assertEqual(refused.returncode, 2)
+        self.assertEqual(json.loads(refused.stderr)["reason"], "recipient_unaddressable")
+        self.send("resume-work", "Perform the new task.")
+        grant = self.grant()
+        self.assertNotIn("Detached job fixture", grant["message"])
+        self.assertNotIn("Progress note only.", grant["message"])
+        self.assertEqual(self.finish(grant)["stage"], "confirmed")
+        self.assertEqual(self.row()["state"], "working")
+        output = self.core.run("inbox", "chatgpt:fixture", json_output=False)
+        self.assertIn("Detached job fixture finished", output)
+        self.assertIn("Progress note only.", output)
+
+    def test_job_queued_before_done_cannot_obtain_a_stale_dispatch_grant(self):
+        self.update(state="working")
+        self.seed_legacy_job_mail()
+        action = self.prepare(self.observation())["action_id"]
+        self.core.run("done", "--from", "chatgpt:fixture", "--conversation", "original", "Work complete.")
+        self.assertFalse(self.call("stream-mail-dispatch", name="fixture", action_id=action)["permit"])
+        self.assertFalse(self.prepare()["handled"])
+        self.assert_done_without_recovery()
+
+    def test_legacy_ready_mixed_batch_is_rebuilt_before_dispatch(self):
+        # A pre-upgrade ready reservation may include notifications and actual
+        # instructions. Never grant its stale bytes after demoting a job result.
+        self.update(state="working")
+        self.seed_legacy_job_mail()
+        self.send("new-instruction", "Do a new task.")
+        action = self.prepare(self.observation())["action_id"]
+        self.update(state="done", summary="Work complete.")
+        self.assertFalse(self.call("stream-mail-dispatch", name="fixture", action_id=action)["permit"])
+        self.assertEqual(self.core.meta("stream-continuation:" + action)["stage"], "refused")
+        self.assertEqual(self.row()["state"], "done")
+        self.assertEqual(self.core.sql("SELECT json_extract(row,'$.delivery_route'),read_at FROM mail WHERE id='job:fixture'"),
+                         [("inbox", None)])
+        grant = self.grant()
+        self.assertNotEqual(grant["action_id"], action)
+        self.assertIn("Do a new task.", grant["message"])
+        self.assertNotIn("Detached job fixture", grant["message"])
+        self.assertEqual(self.finish(grant)["stage"], "confirmed")
+        self.assertEqual(self.row()["state"], "working")
+
+    def test_legacy_attempted_job_batch_preserves_done_on_confirmation_and_replay(self):
+        # Model an already-granted job-only send from the old Core without
+        # permitting the new Core to start a browser effect for a done stream.
+        self.update(state="working", summary="Work complete.")
+        self.seed_legacy_job_mail()
+        grant = self.grant()
+        key = "stream-continuation:" + grant["action_id"]
+        journal = self.core.meta(key)
+        journal["previous_state"] = "done"
+        self.core.seed_meta(key, journal)
+        self.assertEqual(self.row()["state"], "unconfirmed")
+        uncertain = {"ok": False, "sent": "unknown"}
+        self.call("stream-mail-result", name="fixture", action_id=grant["action_id"], result=uncertain)
+        self.restart()
+        readback = {"url": URL, "user_message_id": "user-follow-up-1",
+                    "prompt_sha256": grant["prompt_sha256"], "state": "stopped", "observed_at": now()}
+        settled = self.call("stream-mail-reconcile", name="fixture", action_id=grant["action_id"], readback=readback)
+        self.assertEqual(settled["stage"], "confirmed")
+        self.assertEqual(self.call("stream-mail-reconcile", name="fixture", action_id=grant["action_id"], readback=readback), settled)
+        self.assertEqual(self.core.sql("SELECT count(*) FROM mail WHERE read_at IS NOT NULL"), [(1,)])
+        self.assert_done_without_recovery()
+
+    def test_legacy_job_callback_and_replay_preserve_done(self):
+        self.update(state="working", summary="Work complete.")
+        self.seed_legacy_job_mail()
+        grant = self.grant()
+        key = "stream-continuation:" + grant["action_id"]
+        journal = self.core.meta(key)
+        journal["previous_state"] = "done"
+        self.core.seed_meta(key, journal)
+        proof = self.proof(grant)
+        result = self.call("stream-mail-result", name="fixture", action_id=grant["action_id"], result=proof)
+        self.assertEqual(result["stage"], "confirmed")
+        self.assert_done_without_recovery()
+        current = self.row()
+        self.restart()
+        self.assertEqual(self.call("stream-mail-result", name="fixture", action_id=grant["action_id"], result=proof), result)
+        self.assertEqual(self.row(), current)
+        self.assert_done_without_recovery()
+
+    def test_job_refusal_after_completion_does_not_restore_working(self):
+        self.update(state="working")
+        self.seed_legacy_job_mail()
+        grant = self.grant()
+        self.core.run("done", "--from", "chatgpt:fixture", "--conversation", "original", "Work complete.")
+        self.assertEqual(self.finish(grant, ok=False, sent=False)["stage"], "refused")
+        self.assertFalse(self.prepare()["handled"])
+        self.assertEqual(self.core.sql("SELECT json_extract(row,'$.delivery_route'),read_at FROM mail WHERE id='job:fixture'"),
+                         [("inbox", None)])
+        self.assert_done_without_recovery()
+
+    def test_real_instruction_reopens_done_even_with_job_result_waiting(self):
+        self.update(summary="Work complete.")
+        self.seed_legacy_job_mail()
+        self.send("new-instruction", "Do a new task.")
+        grant = self.grant()
+        self.assertIn("Do a new task.", grant["message"])
+        self.assertNotIn("Detached job fixture", grant["message"])
+        self.assertEqual(self.finish(grant)["stage"], "confirmed")
+        self.assertEqual(self.row()["state"], "working")
+        self.assertNotIn("summary", self.row())
+        self.assertEqual(self.core.sql("SELECT id, read_at IS NOT NULL FROM mail ORDER BY id"),
+                         [("job:fixture", 0), ("new-instruction", 1)])
 
     def test_mid_turn_and_unknown_or_recovering_readings_never_dispatch(self):
         self.update(state="working")
@@ -145,7 +329,9 @@ class StreamMailTests(unittest.TestCase):
     def test_late_confirmation_after_close_settles_without_reopening(self):
         self.send()
         grant = self.grant()
-        self.core.run("close", "chatgpt:fixture")
+        close = self.core.run("close", "chatgpt:fixture", ok=False)
+        self.assertEqual(close.returncode, 2)
+        self.assertEqual(json.loads(close.stdout)["outcome"], "still_running")
         self.assertEqual(self.finish(grant)["stage"], "confirmed")
         self.assertEqual(self.row()["state"], "closed")
         self.assertEqual(self.core.sql("SELECT state FROM principals WHERE name='chatgpt:fixture'"), [("closed",)])
@@ -180,11 +366,17 @@ class StreamMailTests(unittest.TestCase):
     def test_lost_grant_reply_and_done_projection_loss_do_not_allow_resend(self):
         self.send()
         grant = self.grant()
-        refused = self.core.run("done", "--from", "chatgpt:fixture", "The previous turn finished.", ok=False)
+        # A working, inbox-addressable stream must read later unclaimed parent
+        # mail; the attempted batch itself already owns its mail. Model the
+        # provider starting the turn without returning the grant result.
+        self.update(state="working")
+        self.send("mail-2", "Arrived after the dispatch grant.")
+        refused = self.core.run("done", "--from", "chatgpt:fixture", "--conversation", "original", "The previous turn finished.", ok=False)
         self.assertEqual(refused.returncode, 2)
-        self.assertEqual(json.loads(refused.stdout)["reason"], "unread_parent_mail")
+        refusal = json.loads(refused.stdout)
+        self.assertEqual((refusal["reason"], refusal["unread_parent_mail"]), ("unread_parent_mail", 1))
         self.assertEqual(self.row()["continuation_request"]["id"], grant["action_id"])
-        done = self.core.run("done", "--from", "chatgpt:fixture", "--force", "The previous turn finished.")
+        done = self.core.run("done", "--from", "chatgpt:fixture", "--conversation", "original", "--force", "The previous turn finished.")
         self.assertTrue(done["forced"])
         self.assertNotIn("continuation_request", self.row())
         self.restart()
@@ -198,6 +390,8 @@ class StreamMailTests(unittest.TestCase):
         self.assertEqual(self.row()["mail_turns"], 1)
         self.assertEqual(self.row()["state"], "done")
         self.assertEqual(self.row()["summary"], "The previous turn finished.")
+        self.assertEqual(self.core.sql("SELECT id, read_at IS NOT NULL FROM mail WHERE recipient='chatgpt:fixture' ORDER BY id"),
+                         [("mail-1", 1), ("mail-2", 0)])
 
     def test_definite_pre_send_refusal_releases_only_its_claims(self):
         self.send()
@@ -363,7 +557,7 @@ class StreamMailTests(unittest.TestCase):
         self.send()
         grant = self.grant()
         self.finish(grant)
-        self.core.run("done", "--from", "chatgpt:fixture", "Mail follow-up finished.")
+        self.core.run("done", "--from", "chatgpt:fixture", "--conversation", "original", "Mail follow-up finished.")
         launch = self.call("stream-begin", name="fixture", prompt="fresh.md", prompt_sha256="a"*64,
                            browser="local-extension", mode="xhigh", parent="lead")["launch"]
         self.assertTrue(self.call("stream-dispatch", launch=launch)["permit"])

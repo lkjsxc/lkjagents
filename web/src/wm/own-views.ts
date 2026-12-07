@@ -66,7 +66,9 @@ export function createOwnViews(
   const stored = (tab: string): Stored => loadViewState<Stored>(instance(tab));
   const route = (tab: string): Route => {
     const r = stored(tab).route;
-    return r && Array.isArray(r.parts) ? { page: r.page, parts: r.parts.map(String), params: new URLSearchParams(r.params) } : defaultRoute(tab);
+    if (!r || !Array.isArray(r.parts)) return defaultRoute(tab);
+    if (r.page === 'post') return { page: 'timeline', parts: [], params: new URLSearchParams(r.params) };
+    return { page: r.page, parts: r.parts.map(String), params: new URLSearchParams(r.params) };
   };
   const keep = (tab: string, r: Route): void =>
     saveViewState(instance(tab), { ...stored(tab), route: { page: r.page, parts: r.parts, params: r.params.toString() } });

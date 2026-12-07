@@ -175,7 +175,8 @@ fn stream_job_done_and_retracking_keep_checkout_with_its_lifetime() {
         &mut core,
         "job-a",
         json!({"op":"job_run","owner":"chatgpt:fixture",
-            "name":"build","worktree":f.linked,"argv":["/usr/bin/true"],"checkout":observed}),
+            "name":"build","worktree":f.linked,"argv":["/usr/bin/true"],"checkout":observed,
+            "conversation":"track-a"}),
     );
     assert_eq!(job["outcome"], "job");
     assert_eq!(f.row("chatgpt:fixture")["checkout"], json!(f.linked));
@@ -209,7 +210,7 @@ fn stream_job_done_and_retracking_keep_checkout_with_its_lifetime() {
             &mut core,
             "done-a",
             json!({"op":"done","from":"chatgpt:fixture",
-            "summary":"complete","checkout":done})
+            "sender_conversation":"continued","summary":"complete","checkout":done})
         )["outcome"],
         "done"
     );
@@ -243,7 +244,7 @@ fn stream_job_done_and_retracking_keep_checkout_with_its_lifetime() {
 }
 
 #[test]
-fn automatic_done_ignores_only_a_stale_checkout_lifetime() {
+fn late_done_leaves_the_replacement_checkout_and_state_intact() {
     use crate::checkouts::apply_automatic;
 
     let f = Fixture::new();
@@ -268,7 +269,7 @@ fn automatic_done_ignores_only_a_stale_checkout_lifetime() {
         &f.state,
         "raced-done",
         &json!({"op":"done","from":"chatgpt:fixture",
-        "summary":"completed across continuation","checkout":old_automatic}),
+        "sender_conversation":"track-a","summary":"completed across continuation","checkout":old_automatic}),
     )
     .unwrap();
 
@@ -293,10 +294,10 @@ fn automatic_done_ignores_only_a_stale_checkout_lifetime() {
     core.process_commands(NOW).unwrap();
     assert_eq!(
         commands::read(&f.state, "raced-done").unwrap()["outcome"],
-        "done"
+        "late_report"
     );
     let current = f.row("chatgpt:fixture");
-    assert_eq!(current["state"], "done");
+    assert_eq!(current["state"], "working");
     assert_eq!(current["tracking_id"], "continued");
     assert_eq!(current["checkout"], json!(f.main));
     assert_eq!(current["checkout_lifetime"]["id"], "continued");
@@ -412,7 +413,7 @@ fn retracking_the_same_conversation_archives_and_clears_checkout() {
             &mut core,
             "done-a",
             json!({"op":"done","from":"chatgpt:fixture",
-        "summary":"complete"})
+        "sender_conversation":"track-a","summary":"complete"})
         )["outcome"],
         "done"
     );

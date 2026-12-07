@@ -24,6 +24,7 @@ from browser_runtime import LockBusy, LockTimeout
 from chatgpt_records import recorded as chatgpt_records
 import crew_callbacks
 from crew_callbacks import deliver, record_meta, whoami, mythos_out_all
+from crew_stream_worker import report_instruction
 
 W = str(Path(os.environ.get("CREW_WORKSPACE", Path.home() / "workspace")))
 STATE = os.environ.get("CREW_STATE", str(Path.home() / ".local/state/crew"))
@@ -108,9 +109,9 @@ def chatgpt_run(args, timeout=400, *, browser, env=None):
     return {"ok": False, "why": "browser response missing or unreadable"}
 
 
-def chatgpt_check(args, timeout, *, browser):
+def chatgpt_check(args, timeout, *, browser, **route_options):
     try:
-        with chatgpt_route(browser) as env:
+        with chatgpt_route(browser, **route_options) as env:
             return chatgpt_run(args, timeout=timeout, browser=browser, env=env)
     except CHATGPT_BUSY as exc:
         return {"ok": False, "skipped": True, "why": str(exc)}
@@ -156,8 +157,7 @@ def chatgpt_cancel(launch, why):
     return {"ok": False, "why": why, "launch": launch}, 2
 
 
-def chatgpt_dispatch(reservation, args, *, browser, env=None):
-    launch = "command:" + uuid.uuid4().hex
+def chatgpt_dispatch(launch, reservation, args, *, browser, env=None):
     try:
         admitted = crew_callbacks.call("stream-begin", {**reservation, "request_id": launch})
     except CHATGPT_ERRORS as exc:
@@ -179,14 +179,15 @@ def chatgpt_dispatch(reservation, args, *, browser, env=None):
         return chatgpt_cancel(launch, "could not confirm the dispatch grant")
     result = chatgpt_run([*args, "--launch", launch, "--prompt-sha256", reservation["prompt_sha256"]],
                          browser=browser, env=env)
-    observed = {key: result[key] for key in ("ok", "url", "why", "sent", "activity", "observed_at") if key in result}
+    observed = {key: result[key] for key in ("ok", "url", "why", "sent", "activity", "observed_at", "provider_notices") if key in result}
     try:
         settled = crew_callbacks.call("stream-result", {"launch": launch, "result": observed})
     except CHATGPT_ERRORS:
         settled = {}
     code = {"confirmed": 0, "refused": 1, "uncertain": 2}.get(settled.get("stage"))
     if settled.get("outcome") != "stream_result" or code is None:
-        return {"ok": False, "why": "could not confirm dispatch settlement", "launch": launch}, 2
+        evidence = {key: result[key] for key in ("url", "message_sha256") if key in result}
+        return {"ok": False, "why": "could not confirm dispatch settlement", "launch": launch, **evidence}, 2
     if code == 2:
         result = {**result, "ok": False, "why": result.get("why") or "dispatch requires readback", "launch": launch}
     return result, code
@@ -220,7 +221,9 @@ def file_research_meta(name, stream, result):
     turn = research_turn(stream, result)
     text = result.get("meta") or ""
     if turn and result.get("meta_label") == name and isinstance(text, str) and plain(PREFIX + text):
-        record_meta("chatgpt:" + name, text, key="provider-meta:chatgpt:xhigh:" + turn)
+        conversation = stream.get("mail_lifetime") or stream.get("tracking_id")
+        record_meta("chatgpt:" + name, text, key="provider-meta:chatgpt:xhigh:" + turn,
+                    conversation=conversation)
         return True
     return False
 
@@ -289,7 +292,7 @@ def cmd_gemini(argv):
     import tempfile
     from browser_runtime import private_dir
     from gemini_brief import brief_message, briefing_prompt, pack_summary_prompt, save_brief
-    from gemini_session import APPS, MODELS, stopped
+    from gemini_session import APPS, MODELS, WEB_APPS, stopped
     from gemini_packet import PACKET_BYTES, build_packet
 
     parser = argparse.ArgumentParser(prog="crew gemini")
@@ -313,14 +316,19 @@ def cmd_gemini(argv):
     recovery.add_argument("--final-line", help="literal terminal line requested in a text prompt")
     recovery.add_argument("--timeout", type=int, default=120, help="foreground wait in seconds (1 to 120)")
     for command in (ask, brief, summary):
-        command.add_argument("--app", default="studio", choices=APPS)
+        command.add_argument("--app", default="task", choices=APPS)
         command.add_argument("--browser", choices=BROWSERS)
         command.add_argument("--timeout", type=int,
                              help="response wait in seconds (default: 900, Neon asks, Web briefs and Argon: 1800)")
     args = parser.parse_args(argv)
     if args.action == "packet":
         try:
-            sys.stdout.buffer.write(build_packet(args.ref, args.base, args.question, args.file).encode("utf-8"))
+            packet = build_packet(args.ref, args.base, args.question, args.file)
+            sys.stdout.buffer.write(packet.text.encode("utf-8"))
+            if packet.question_omissions:
+                print("crew: Gemini packet omitted question-named evidence:", file=sys.stderr)
+                for row in packet.question_omissions:
+                    print(f"  {row}", file=sys.stderr)
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             die(str(exc))
         return
@@ -364,7 +372,7 @@ def cmd_gemini(argv):
 
     signal.signal(signal.SIGTERM, stopped)
     long_wait = args.model == "argon" or (args.action == "ask" and args.model == "neon") or (
-        args.app == "web" and args.action != "ask")
+        args.app in WEB_APPS and args.action != "ask")
     timeout = args.timeout or (1800 if long_wait else 900)
     try:
         result = gemini_request(args.app, args.model, packet, run_dir, timeout=timeout, browser=browser,
@@ -400,8 +408,9 @@ def gemini_request(app, model, prompt, run_dir, *, timeout, browser, briefing=Fa
 
     packet = closing_request(prompt, briefing=briefing)
     base = Path(STATE) / "gemini"
+    thinking = "high" if app == "studio" and model == "neon" and not briefing else None
     with remote_lock(browser, Locked("edge")):
-        result = request(app, model, packet, run_dir, base=base, max_seconds=timeout, browser=browser,
+        result = request(app, model, packet, run_dir, base=base, max_seconds=timeout, browser=browser, thinking=thinking,
                          meta_format="brief" if briefing else "plain", brief_source=brief_source, parent=whoami())
     if not (app == "web" and browser in ("local", "local-extension") and briefing and result["state"] == "deadline"):
         return result
@@ -428,11 +437,12 @@ def gemini_request(app, model, prompt, run_dir, *, timeout, browser, briefing=Fa
 
 
 def file_gemini_meta(app, result):
+    from gemini_session import APPS
     from provider_meta import PREFIX, plain
 
     turn = result.get("meta_turn") or ""
     text = result.get("meta") or ""
-    if (app in ("studio", "web") and result.get("app") == app and result.get("state") == "readable"
+    if (app in APPS and result.get("app") == app and result.get("state") == "readable"
             and isinstance(turn, str) and re.fullmatch(r"[0-9a-f]{32}", turn)
             and isinstance(text, str) and plain(PREFIX + text)):
         record_meta("gemini:" + app, text, key="provider-meta:gemini:" + app + ":" + turn)
@@ -454,9 +464,17 @@ def cmd_mistral(argv):
     commands = parser.add_subparsers(dest="action", required=True)
     ask = commands.add_parser("ask")
     ask.add_argument("--timeout", type=int, default=180, help="response wait in seconds (default: 180)")
+    vibe = commands.add_parser("vibe", help="send one low-stakes draft or summary to Vibe Code")
+    vibe.add_argument("--prompt", type=Path, required=True, metavar="FILE")
+    vibe.add_argument("--timeout", type=int, default=180, help="total time in seconds (default: 180)")
     args = parser.parse_args(argv)
     if args.timeout <= 0:
         parser.error("--timeout must be positive")
+    if args.action == "vibe":
+        from mistral_vibe import run
+
+        signal.signal(signal.SIGTERM, stopped)
+        raise SystemExit(run(args.prompt, Path(STATE) / "mistral", args.timeout))
     try:
         prompt = sys.stdin.buffer.read().decode("utf-8")
     except UnicodeDecodeError:
@@ -487,11 +505,11 @@ def cmd_verify(argv):
     raise SystemExit(verify(argv, Path(W), Path(STATE)))
 
 
-def chatgpt_research_prompt(name, raw):
+def chatgpt_research_prompt(name, raw, conversation):
     contents = " ".join(line.strip() for line in raw.decode().splitlines() if line.strip())
     if not contents:
         raise ValueError("the research prompt is empty")
-    return f"You are crew member chatgpt:{name}. {contents}"
+    return f"You are crew member chatgpt:{name}. {report_instruction(conversation)} {contents}"
 
 
 def chatgpt_reconcile(name):
@@ -509,19 +527,11 @@ def chatgpt_reconcile(name):
         args += ["--prompt-sha256", fingerprint]
     if binding["kind"] == "mail":
         args += ["--message", binding["message"]]
-    if binding["kind"] == "launch" and binding["mode"] == "xhigh" and url and binding["prompt"]:
-        try:
-            raw = Path(binding["prompt"]).read_bytes()
-            if hashlib.sha256(raw).hexdigest() == fingerprint:
-                args += ["--message", chatgpt_research_prompt(name, raw)]
-        except (OSError, ValueError):
-            pass
     result = chatgpt_check(args, timeout=430, browser=chatgpt_browser(binding["browser"]))
     if not result.get("ok"):
         return result
     if binding["kind"] == "launch" and result.get("prompt_sha256") != fingerprint:
-        if result.get("prompt_sha256") is not None or "--message" not in args:
-            return {"ok": False, "why": "the recorded prompt no longer matches the attempt"}
+        return {"ok": False, "why": "the recorded prompt no longer matches the attempt"}
     readback = {key: result.get(key) for key in ("url", "user_message_id", "state", "observed_at") if key in result}
     if binding["kind"] == "mail":
         if result.get("prompt_sha256") != fingerprint:
@@ -564,14 +574,16 @@ def cmd_chatgpt(argv):
         browser = selected_browser(ap, chatgpt_browser(a.browser))
         prompt = Path(a.prompt).resolve(strict=True)
         raw = prompt.read_bytes()
+        launch = "command:" + uuid.uuid4().hex
         if a.mode == "xhigh":
             try:
-                message = chatgpt_research_prompt(a.stream, raw)
+                message = chatgpt_research_prompt(a.stream, raw, launch)
             except ValueError as exc:
                 ap.error(str(exc))
             project_args = ["--project", a.project] if a.project else []
         else:
-            message = f"You are crew member chatgpt:{a.stream}. Read {CHATGPT_CHARTER} and then {prompt}, and follow them."
+            message = (f"You are crew member chatgpt:{a.stream}. {report_instruction(launch)} "
+                       f"Read {CHATGPT_CHARTER} and then {prompt}, and follow them.")
             project_args = ["--project", "example-project"]
         reservation = {
             "name": a.stream, "prompt": str(prompt), "prompt_sha256": hashlib.sha256(raw).hexdigest(),
@@ -585,7 +597,7 @@ def cmd_chatgpt(argv):
         try:
             with chatgpt_route(browser, writer=True, allow_recent_input=a.owner_input_override) as env:
                 preparing = False
-                result, code = chatgpt_dispatch(reservation, args, browser=browser, env=env)
+                result, code = chatgpt_dispatch(launch, reservation, args, browser=browser, env=env)
         except CHATGPT_ERRORS as exc:
             result = {"ok": False, "why": str(exc)[:300]}
             code = 2
@@ -628,7 +640,7 @@ def cmd_chatgpt(argv):
             die(chatgpt_refusal_message(refusal) if refusal else str(exc))
         if tracked.get("outcome") != "stream_tracked":
             die("stream tracking request is admitted and awaiting Core", 2)
-        print("tracking " + a.stream)
+        print(f"tracking {a.stream}\nConversation identity {tracked['conversation']}")
     elif sub == "read":
         ap = argparse.ArgumentParser(prog="crew chatgpt read")
         ap.add_argument("stream")
@@ -703,6 +715,13 @@ def watch_streams(argv):
     return watch(argv, globals())
 
 
+def stop_stream(argv):
+    name, request, url, browser = argv
+    args = ["stop", "--url", url, "--label", name, "--close-request", request]
+    result = chatgpt_check(args, timeout=180, browser=chatgpt_browser(browser), writer=True)
+    print(json.dumps(result, ensure_ascii=False))
+
+
 def main():
     signal.signal(signal.SIGCHLD, signal.SIG_DFL)
     if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
@@ -721,7 +740,7 @@ def main():
         "browser": cmd_browser, "web": cmd_web, "x": lambda a: cmd_publish("x", a),
         "youtube": lambda a: cmd_publish("youtube", a), "verify": cmd_verify,
         "_gemini-daily": cmd_gemini_daily,
-        "_watch-stream": watch_streams,
+        "_watch-stream": watch_streams, "_stop-stream": stop_stream,
     }.get(command)
     if not handler:
         die("unknown adapter " + command, 2)

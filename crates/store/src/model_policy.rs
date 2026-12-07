@@ -265,7 +265,12 @@ pub fn live(
             .zip(running["model"].as_str())
             .map(|(b, m)| format!("{b}:{m}"));
         let pending = if native {
-            policy["mode"] != "auto" && wanted.is_some() && wanted != current.as_deref()
+            policy["mode"] != "auto"
+                && wanted.is_some()
+                && (wanted != current.as_deref()
+                    || policy["effort"]
+                        .as_str()
+                        .is_some_and(|effort| running["effort"] != effort))
         } else {
             running["source"] == "seat"
                 && revision > running["applied_revision"].as_u64().unwrap_or(0)
@@ -460,6 +465,25 @@ mod tests {
         assert_eq!(view["w1"]["live"]["switch_pending"], true);
         assert_eq!(view["w1"]["live"]["applies"], "next_generation");
         assert_eq!(view["w1"]["live"]["effort"], "high");
+        c.execute(
+            "UPDATE meta SET value=? WHERE key='model-policy:w1'",
+            [
+                json!({"mode":"pin","model":"codex:gpt-6.2-sol","effort":"xhigh","revision":2})
+                    .to_string(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            live(&dir, &c, &registry).unwrap()["w1"]["live"]["switch_pending"],
+            true
+        );
+        let mut applied = registry.clone();
+        applied["w1"]["effort"] = json!("xhigh");
+        applied["w1"]["policy_revision"] = json!(2);
+        assert_eq!(
+            live(&dir, &c, &applied).unwrap()["w1"]["live"]["switch_pending"],
+            false
+        );
         assert!(!view.contains_key("old"));
         fs::remove_dir_all(&dir).unwrap();
     }

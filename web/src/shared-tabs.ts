@@ -46,6 +46,7 @@ export function targetRoute(target: string): Route | null {
   if (!t) return null;
   if (t.kind === "stream") return { page: "agent", parts: [t.agent, "stream"], params };
   if (t.kind === "file") return { page: "files", parts: [t.root, ...t.path.split("/")], params };
+  if (t.kind === "post") return { page: "timeline", parts: [], params };
   return { page: t.kind, parts: [], params };
 }
 
@@ -200,7 +201,7 @@ function render(): void {
 function iconFor(target: string): string {
   const t = parseTarget(target);
   if (!t) return "file";
-  return t.kind === "stream" ? "stream" : t.kind === "file" ? (isImagePath(t.path) ? "image" : /\.(md|markdown)$/i.test(t.path) ? "doc" : "file") : t.kind;
+  return t.kind === "stream" ? "stream" : t.kind === "file" ? (isImagePath(t.path) ? "image" : /\.(md|markdown)$/i.test(t.path) ? "doc" : "file") : t.kind === "post" ? "timeline" : t.kind;
 }
 
 function chip(t: SharedTab): HTMLElement {

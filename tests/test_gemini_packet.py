@@ -42,7 +42,7 @@ class PacketTests(unittest.TestCase):
 
     def packet(self, ref="HEAD", base=None, files=()):
         with chdir(self.repo):
-            return build_packet(ref, base, self.question, files)
+            return build_packet(ref, base, self.question, files).text
 
     def test_pinned_hunks_and_callers_callees_across_languages(self):
         fixtures = {
@@ -108,13 +108,273 @@ class PacketTests(unittest.TestCase):
         for path in ("tests/huge.rs", "generated/huge.ts", "worker-prompt.md", "briefs/seat.json"):
             self.assertIn(f'"{path}"', omitted)
 
+    def test_mixed_changed_files_claim_budget_before_ambient_callers(self):
+        self.write("src/ambient.lkj", "".join(
+            f"fn caller_{i}() {{ open(); }} // " + "a" * 100 + "\n" for i in range(100)))
+        base = self.commit()
+        self.write("formal/examples/probe.lkj", "pub fn open() {}\n")
+        # These unsupported file types have no function parser. The new-file
+        # diff is a single hunk, but review evidence must reach every file.
+        paths = ("formal/SealAccess.lean", "formal/SealedOwners.lean",
+                 "formal/check-sealed.sh", "formal/sealed-owners.md")
+        for path in paths:
+            prefix = {".lean": "theorem t{n} : True := by trivial -- ",
+                      ".sh": "# check {n}: ", ".md": "- Rule {n}: "}[Path(path).suffix]
+            self.write(path, "".join(prefix.format(n=i) + "x" * 90 + "\n" for i in range(90)))
+        self.commit()
+        with patch("gemini_packet.PACKET_BYTES", 12000):
+            packet = self.packet(base=base)
+        evidence, omitted = packet.split("## Omitted", 1)
+        for path in paths:
+            with self.subTest(path=path):
+                self.assertIn(f'### Diff "{path}"', evidence)
+                self.assertIn(f'"{path}"', omitted)
+        self.assertIn('### New REF item "formal/examples/probe.lkj"', evidence)
+        self.assertNotIn('### REF "src/ambient.lkj"', evidence)
+        self.assertLessEqual(len(packet.encode()), 12000)
+
+    def test_plain_question_words_cannot_displace_changed_hunks(self):
+        for name in ("attached", "maximum", "measured", "handle", "scope", "RetainedHandle"):
+            self.write(f"unrelated/{name}.py",
+                       f"def {name}():\n" + "    # " + "noise" * 160 + "\n    return 1\n")
+        for name in ("a", "b"):
+            self.write(f"formal/{name}.lean", "-- " + "old_" + name * 500 + "\n")
+        self.commit()
+        for name in ("a", "b"):
+            self.write(f"formal/{name}.lean", "-- " + "new_" + name * 500 + "\n")
+        self.commit()
+        self.question.write_text("Review the attached and measured experiment. Check the maximum, "
+                                 "handle and scope. Is RetainedHandle relevant?")
+        with patch("gemini_packet.PACKET_BYTES", 4_000):
+            packet = self.packet()
+        evidence = packet.split("## Evidence", 1)[1].split("## Omitted", 1)[0]
+        self.assertIn('### Diff "formal/a.lean"', evidence)
+        self.assertIn('### Diff "formal/b.lean"', evidence)
+        for name in ("attached", "maximum", "measured", "handle", "scope"):
+            self.assertNotIn(f'Question REF "unrelated/{name}.py"', evidence)
+        self.assertLessEqual(len(packet.encode()), 4_000)
+        # A deliberate identifier reference is still eligible outside the diff.
+        self.question.write_text("Review `handle` and RetainedHandle.")
+        evidence = self.packet().split("## Evidence", 1)[1].split("## Omitted", 1)[0]
+        self.assertIn('Question REF "unrelated/handle.py"', evidence)
+        self.assertIn('Question REF "unrelated/RetainedHandle.py"', evidence)
+        self.question.write_text('Review "handle" and \'scope\'.')
+        evidence = self.packet().split("## Evidence", 1)[1].split("## Omitted", 1)[0]
+        self.assertIn('Question REF "unrelated/handle.py"', evidence)
+        self.assertIn('Question REF "unrelated/scope.py"', evidence)
+
+    def test_question_promotes_changed_file_by_unique_basename(self):
+        self.write("formal/Controls.lean", "-- " + "c" * 1_100 + "\n")
+        self.write("formal/CounterSlots.lean", "-- " + "s" * 1_100 + "\n")
+        self.commit()
+        with patch("gemini_packet.PACKET_BYTES", 2_050):
+            unpinned = self.packet().split("## Omitted", 1)[0]
+            self.question.write_text("Review CounterSlots.lean.\n")
+            packet = self.packet()
+        evidence, omitted = packet.split("## Omitted", 1)
+        self.assertIn('### Diff "formal/Controls.lean"', unpinned)
+        self.assertNotIn('### Diff "formal/CounterSlots.lean"', unpinned)
+        self.assertIn('### Diff "formal/CounterSlots.lean"', evidence)
+        self.assertNotIn('### Diff "formal/Controls.lean"', evidence)
+        self.assertIn('diff hunk: "formal/Controls.lean"', omitted)
+        self.assertLessEqual(len(packet.encode()), 2_050)
+
+    def test_sunsun_question_pins_java_symbol_hunks_and_gpu_range(self):
+        field = ("class DiffuseField {\n    // OLD_FIELD\n" +
+                 "    // " + "f" * 900 + "\n" +
+                 "    // " + "i" * 900 + "\n    // OLD_FIELD_TAIL\n}\n")
+        history = "class DisplayHistory {\n    void confirm(int slot) {\n        oldConfirm(slot);\n    }\n}\n"
+        self.write("src/DiffuseField.java", field)
+        self.write("src/DisplayHistory.java", history)
+        self.write("src/GpuTransfer.java", "class GpuTransfer {\n  void upload() {\n    GPU_UPLOAD();\n  }\n}\n")
+        self.commit()
+        self.write("src/DiffuseField.java", field.replace("OLD_FIELD", "NEW_FIELD").replace("f" * 900, "F" * 900)
+                   .replace("i" * 900, "I" * 900))
+        self.write("src/DisplayHistory.java", history.replace("oldConfirm", "NEW_CONFIRM"))
+        self.write("src/AAA.java", "class AAA {\n" + ("    // " + "noise" * 100 + "\n") * 70 + "}\n")
+        self.commit()
+        self.question.write_text("Review DiffuseField, confirm, and the GPU upload in `GpuTransfer.java:2–4`.")
+        with patch("gemini_packet.PACKET_BYTES", 7_000):
+            packet = self.packet()
+        evidence = packet.split("## Evidence", 1)[1].split("## Omitted", 1)[0]
+        field_hunk = next(block for block in evidence.split("\n### ") if 'Diff "src/DiffuseField.java"' in block)
+        self.assertIn("NEW_FIELD_TAIL", field_hunk)
+        self.assertIn("F" * 900, field_hunk)
+        self.assertIn('Diff "src/DisplayHistory.java" — confirm', evidence)
+        self.assertIn("NEW_CONFIRM(slot)", evidence)
+        self.assertIn("2:   void upload() {\n3:     GPU_UPLOAD();\n4:   }", evidence)
+        self.assertLess(evidence.index("GPU_UPLOAD()"), evidence.index('Diff "src/AAA.java"'))
+        self.assertLessEqual(len(packet.encode()), 7_000)
+
+    def test_example_language_question_pins_lean_hunks_and_probe_range_before_noise(self):
+        self.write("tools/probe.sh", "#!/bin/sh\n" + "check " + "p" * 2_300 + "\nprintf PROBE_TAIL\n")
+        self.commit()
+        lean = ("theorem named : True := by trivial\n-- " + "x" * 2_300 + "\n-- LEAN_TAIL\n")
+        self.write("formal/SealAccess.lean", lean)
+        self.write("formal/SealedOwners.lean", lean.replace("LEAN_TAIL", "OWNERS_TAIL"))
+        self.write("compiler/AAA.lean", ("-- " + "n" * 100 + "\n") * 250)
+        self.commit()
+        self.question.write_text("Check SealAccess.lean, `formal/SealedOwners.lean`, and `tools/probe.sh` lines 2-3.")
+        with patch("gemini_packet.PACKET_BYTES", 9_000):
+            packet = self.packet()
+        evidence = packet.split("## Evidence", 1)[1].split("## Omitted", 1)[0]
+        self.assertIn("3: printf PROBE_TAIL", evidence)
+        for path, tail in [("formal/SealAccess.lean", "LEAN_TAIL"), ("formal/SealedOwners.lean", "OWNERS_TAIL")]:
+            hunk = next(block for block in evidence.split("\n### ") if f'Diff "{path}"' in block)
+            self.assertIn("x" * 2_300, hunk)
+            self.assertIn(tail, hunk)
+        if 'Diff "compiler/AAA.lean"' in evidence:
+            self.assertLess(evidence.index("OWNERS_TAIL"), evidence.index('Diff "compiler/AAA.lean"'))
+        self.assertLessEqual(len(packet.encode()), 9_000)
+
+    def test_named_overflow_reports_every_cut_range_to_packet_and_cli(self):
+        self.write("formal/SealAccess.lean", "kept\n" + ("-- " + "界" * 9_000 + "\n") * 2)
+        self.commit()
+        self.write("other.lean", "-- small change\n")
+        self.write("Spill.lean", "-- " + "界" * 9_000 + "\n")
+        self.commit()
+        self.question.write_text("Review SealAccess.lean:1, SealAccess.lean:2, `formal/SealAccess.lean:3` and Spill.lean.")
+        result = subprocess.run([sys.executable, "-I", str(ROOT / "bin/crew-adapters"), "gemini",
+                                 "packet", "HEAD", "--question", str(self.question)],
+                                cwd=self.repo, capture_output=True, timeout=5, check=True)
+        evidence, omitted = result.stdout.decode().split("## Omitted", 1)
+        self.assertIn("1: kept", evidence)
+        self.assertNotIn("界", evidence)
+        for entry in ('question range: "formal/SealAccess.lean" (2-2)',
+                      'question range: "formal/SealAccess.lean" (3-3)', 'question diff hunk: "Spill.lean"'):
+            self.assertIn(entry, omitted)
+            self.assertIn(entry, result.stderr.decode())
+        self.assertLessEqual(len(result.stdout), PACKET_BYTES)
+
+    def test_named_unchanged_type_body_and_deleted_method_hunk(self):
+        self.write("cache.py", "@sealed\nclass CacheRecord:\n    # STABLE_FIELD\n    token: str\n")
+        self.write("Render.java", "class Render {\n    void dropFrame() {\n        removeOldFrame();\n    }\n}\n")
+        self.commit()
+        self.write("Render.java", "class Render {}\n")
+        self.commit()
+        self.question.write_text("How do CacheRecord and dropFrame relate?")
+        evidence = self.packet().split("## Evidence", 1)[1]
+        self.assertIn('Question REF "cache.py":1-4 (CacheRecord)', evidence)
+        self.assertIn("1: @sealed\n2: class CacheRecord:", evidence)
+        self.assertIn('Diff "Render.java" — dropFrame', evidence)
+        self.assertIn("-        removeOldFrame();", evidence)
+        self.assertIn('Question REF "cache.py":1-4 (CacheRecord)', self.packet(base="HEAD"))
+
+    def test_question_excerpt_uses_relevant_ref_lines_within_cap(self):
+        path = "formal/sealed-binding.md"
+        filler = "Background " + "界" * 55 + "\n"
+        rule = "Slots preserve the sealed trust boundary under delegation."
+        self.write(path, "INTRO_MARKER\n" + filler * 80 + rule + "\n" + filler * 25)
+        self.commit()
+        self.write("formal/CounterSlots.lean", "-- change\n")
+        self.commit()
+        (self.repo / path).write_text("WORKTREE_ONLY")
+        self.question.write_text(f"How does `{path}` define the delegation trust boundary?")
+        packet = self.packet()
+        start = packet.index(f'### Question REF "{path}"')
+        section = packet[start:].split("\n###", 1)[0]
+        self.assertIn(f"82: {rule}", section)
+        self.assertNotIn("INTRO_MARKER", section)
+        self.assertNotIn("WORKTREE_ONLY", packet)
+        self.assertLessEqual(len(section.encode()), 2_048)
+
+    def test_question_ignores_ambiguous_missing_and_excluded_names(self):
+        self.write("Spec.md", "root spec\n")
+        self.write("formal/Spec.md", "nested spec\n")
+        self.write("formal/Sealed Slots.md", "quotation test\n")
+        self.write("briefs/private.md", "PRIVATE BRIEF\n")
+        self.write("old.md", "removed spec\n")
+        self.commit()
+        self.git("rm", "old.md")
+        self.commit()
+        self.question.write_text(
+            'Review Spec.md, missing.md, wrong/Spec.md, old.md, briefs/private.md and "formal/Sealed Slots.md".')
+        evidence = self.packet().split("## Evidence", 1)[1]
+        self.assertIn('### Question REF "formal/Sealed Slots.md"', evidence)
+        self.assertIn("quotation test", evidence)
+        self.assertNotIn("root spec", evidence)
+        self.assertNotIn("nested spec", evidence)
+        self.assertNotIn("missing.md", evidence)
+        self.assertNotIn("PRIVATE BRIEF", evidence)
+        self.assertNotIn('### Question REF "old.md"', evidence)
+        self.question.write_text("Review `./Spec.md` and `formal/Spec.md:1`.")
+        packet = self.packet()
+        self.assertIn('### Question REF "Spec.md"', packet)
+        self.assertIn('### Question REF "formal/Spec.md"', packet)
+
+    def test_question_overflow_preserves_explicit_pin_and_lists_named_omissions(self):
+        for path in ("a.md", "z.md"):
+            self.write(path, "Rule " + "界" * 300 + "\n")
+        self.write("extra.md", "prefix\n" + "explicit " + "z" * 260 + "\nsuffix\n")
+        self.commit()
+        self.write("src/change.lean", "-- " + "d" * 700 + "\n")
+        self.commit()
+        self.question.write_text("Review z.md before a.md and z.md again.")
+        with patch("gemini_packet.PACKET_BYTES", 2_300), patch("gemini_packet.OMITTED_BYTES", 0):
+            packet = self.packet(files=["extra.md:2-2"])
+        evidence, omitted = packet.split("## Omitted", 1)
+        pin = evidence.index('### Pinned REF "extra.md":2-2')
+        named = evidence.index('### Question REF "z.md"')
+        self.assertLess(pin, named)
+        self.assertNotIn("prefix", evidence)
+        self.assertNotIn('### Question REF "a.md"', evidence)
+        self.assertEqual(evidence.count('### Question REF "z.md"'), 1)
+        self.assertIn('question excerpt: "a.md"', omitted)
+        self.assertIn('diff hunk: "src/change.lean"', omitted)
+        self.assertLessEqual(len(packet.encode()), 2_300)
+
+        with patch("gemini_packet.PACKET_BYTES", 1_900):
+            packet = self.packet(files=["extra.md:2-2"])
+        evidence, omitted = packet.split("## Omitted", 1)
+        self.assertIn('### Pinned REF "extra.md":2-2', evidence)
+        for path in ("z.md", "a.md"):
+            self.assertNotIn(f'### Question REF "{path}"', evidence)
+            self.assertIn(f'question excerpt: "{path}"', omitted)
+        self.assertLessEqual(len(packet.encode()), 1_900)
+
     def test_many_large_paths_have_bounded_omission_inventory(self):
         for n in range(100):
             self.write(f"tests/{n:03d}-{'z' * 100}.rs", "// " + "x" * 26_000 + "\n")
         self.commit()
         packet = self.packet()
         self.assertLessEqual(len(packet.encode("utf-8")), PACKET_BYTES)
-        self.assertIn("further omission row(s) not listed", packet)
+        omitted = packet.split("## Omitted", 1)[1]
+        for n in range(100):
+            self.assertIn(f'"tests/{n:03d}-{"z" * 100}.rs"', omitted)
+
+    def test_hunk_fragments_preserve_lines_coordinates_and_no_newline_marker(self):
+        from gemini_packet import hunk_parts
+        # A middle-file replacement with an indivisible long Unicode line and
+        # a no-newline marker. Fragments can be deletion- or insertion-only.
+        original = ("@@ -7,3 +7,4 @@ context\n unchanged\n-" + "界" * 20 + "\n"
+                    "-tail\n\\ No newline at end of file\n+new\n+" + "x" * 45 + "\n"
+                    "+end\n\\ No newline at end of file\n")
+        with patch("gemini_packet.DIFF_CHUNK_BYTES", 40):
+            parts = list(hunk_parts(original))
+        self.assertEqual([part.split("\n", 1)[0] for part in parts], [
+            "@@ -7,1 +7,1 @@ context", "@@ -8,1 +7,0 @@ context",
+            "@@ -9,1 +8,1 @@ context", "@@ -9,0 +9,1 @@ context",
+            "@@ -9,0 +10,1 @@ context"])
+        self.assertEqual("".join(part.split("\n", 1)[1] for part in parts),
+                         original.split("\n", 1)[1])
+        with patch("gemini_packet.DIFF_CHUNK_BYTES", 10):
+            self.assertEqual(list(hunk_parts("@@ -0,0 +1,2 @@\n+one\n+two\n")),
+                             ["@@ -0,0 +1,2 @@\n+one\n+two\n"])
+            self.assertEqual(list(hunk_parts("@@ -1,2 +0,0 @@\n-one line\n-two line\n")),
+                             ["@@ -1,1 +0,0 @@\n-one line\n", "@@ -2,1 +0,0 @@\n-two line\n"])
+
+    def test_omission_inventory_reserves_changed_paths_not_ambient_details(self):
+        from collections import Counter
+        from gemini_packet import omission_section
+        changed = {"a.lean", "b.sh", "c.md"}
+        omitted = Counter({("diff hunk", path, str(i)): 1 for path in changed for i in range(20)})
+        omitted.update({("ambiguous ambient site", f"ambient/{i}.rs", ""): 1 for i in range(100)})
+        inventory = omission_section(omitted, changed, limit=300)
+        for path in changed:
+            self.assertIn(f'- diff hunk: "{path}"', inventory)
+        self.assertIn("further omission row(s) not listed", inventory)
+        self.assertNotIn('"ambient/', inventory)
+        self.assertLessEqual(len(inventory.encode()), 300)
 
     def test_test_and_generated_hunks_last(self):
         for path in ("generated/a.rs", "tests/a.rs", "src/a.rs"):
@@ -236,7 +496,7 @@ class PacketTests(unittest.TestCase):
         self.commit()
         packet = self.packet()
         self.assertIn('### Modified REF function "src/core.rs":2-2 (same)', packet)
-        self.assertIn("Full REF body is present in selected diff hunks.", packet)
+        self.assertIn("Full REF body is present in selected evidence.", packet)
         self.assertNotIn('### Modified REF function "src/core.rs":5-5', packet)
 
     def test_deletion_only_and_multiline_rust_signature_with_raw_literal(self):

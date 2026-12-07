@@ -21,6 +21,17 @@ fn bind_prompt(mail: &mut Value, row: &Value) {
     mail["stream_url"] = row["url"].clone();
 }
 
+// Detached jobs can wake an unfinished stream that is waiting for their
+// result, but neither a job receipt nor passive mail authorizes new work
+// after the stream reports completion. Match the Core job envelope, not
+// arbitrary "done" mail (a child completion can itself be actionable).
+fn notification(mail: &Value) -> bool {
+    matches!(mail["kind"].as_str(), Some("fyi" | "meta"))
+        || (mail["from"] == "core"
+            && mail["kind"] == "done"
+            && mail["id"].as_str().is_some_and(|id| id.starts_with("job:")))
+}
+
 pub(super) fn address(c: &Connection, recipient: &str, mail: &mut Value) -> Result<()> {
     if let Some(n) = recipient.strip_prefix("chatgpt:")
         && mail["text"]
@@ -28,6 +39,9 @@ pub(super) fn address(c: &Connection, recipient: &str, mail: &mut Value) -> Resu
             .is_some_and(|body| body.len() <= MAX_BODY)
     {
         match stream(c, n) {
+            Ok(row) if row["state"] == "done" && notification(mail) => {
+                mail["delivery_route"] = json!("inbox");
+            }
             Ok(row) if route(c, &row).is_ok() => bind_prompt(mail, &row),
             Ok(_) => {}
             Err(error) if error.reason == "stream_missing" => {}
@@ -115,6 +129,56 @@ pub(super) fn waiting(c: &Connection, n: &str, row: &Value) -> Result<bool> {
         params![format!("chatgpt:{n}"), lifetime(row).as_str()], |r| r.get(0))?)
 }
 
+// A job may have finished just before done, or been queued by a previous
+// Core release. Keep its body and unread status in the inbox, but retire its
+// prompt route. Never move mail that already owns an output/attempt fence.
+pub(super) fn defer_notifications(c: &Connection, n: &str, row: &Value) -> Result<()> {
+    if row["state"] != "done" {
+        return Ok(());
+    }
+    let mut q = c.prepare(
+        "SELECT m.row FROM mail m WHERE m.recipient=? AND m.read_at IS NULL
+         AND m.task_id IS NULL AND json_extract(m.row,'$.delivery_route')='chatgpt_prompt'
+         AND json_extract(m.row,'$.stream_lifetime')=?
+         AND NOT EXISTS(SELECT 1 FROM meta WHERE key='mail-output:'||m.id)
+         AND NOT EXISTS(SELECT 1 FROM attempts WHERE mail_id=m.id)",
+    )?;
+    let rows = q
+        .query_map(
+            params![format!("chatgpt:{n}"), lifetime(row).as_str()],
+            |r| r.get::<_, String>(0),
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for saved in rows {
+        let mail = crew_store::strict::parse(saved.as_bytes())?;
+        if notification(&mail) {
+            c.execute(
+                "UPDATE mail SET row=json_set(row,'$.delivery_route','inbox') WHERE id=?",
+                [text(&mail, "id")?],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn notification_batch(c: &Connection, p: &Value) -> Result<bool> {
+    let items = p["mail"].as_array().ok_or("stream_mail_batch")?;
+    if items.is_empty() {
+        return Ok(false);
+    }
+    for item in items {
+        let (saved, task): (String, Option<String>) = c.query_row(
+            "SELECT row,task_id FROM mail WHERE id=?",
+            [text(item, "id")?],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if task.is_some() || !notification(&crew_store::strict::parse(saved.as_bytes())?) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn queued(c: &Connection, n: &str, row: &Value) -> Result<Vec<Value>> {
     let mut q = c.prepare(
         "SELECT m.row FROM mail m LEFT JOIN task_policy t ON t.id=m.task_id
@@ -146,6 +210,7 @@ fn available(c: &Connection, item: &Value) -> Result<bool> {
     Ok(c.query_row(
         "SELECT EXISTS(SELECT 1 FROM mail m LEFT JOIN task_policy t ON t.id=m.task_id
          WHERE m.id=? AND m.read_at IS NULL AND m.delivery='admitted' AND m.body_hash=?
+         AND json_extract(m.row,'$.delivery_route')='chatgpt_prompt'
          AND NOT EXISTS(SELECT 1 FROM meta WHERE key='mail-output:'||m.id)
          AND NOT EXISTS(SELECT 1 FROM attempts WHERE mail_id=m.id)
          AND (m.task_id IS NULL OR t.mail_eligible))",
@@ -211,13 +276,12 @@ pub(super) fn send(c: &Connection, body: &Value, at: &str) -> Result<Value> {
     }
     let kind: crew_store::mail::Kind =
         serde_json::from_value(body["kind"].clone()).map_err(|_| "stream_mail_kind")?;
-    let delivery = kind.delivery();
-    let mail_route = if delivery == "passive" {
+    let expected_route = if kind.delivery() == "passive" {
         "inbox"
     } else {
         "chatgpt_prompt"
     };
-    if delivery == "passive" && body["task_id"].is_string() {
+    if kind.delivery() == "passive" && body["task_id"].is_string() {
         return Err("passive_task_mail".into());
     }
     let saved: Option<(String, Option<String>)> = c
@@ -229,29 +293,46 @@ pub(super) fn send(c: &Connection, body: &Value, at: &str) -> Result<Value> {
         let saved = crew_store::strict::parse(saved.as_bytes())?;
         if saved["to"] != to
             || saved["from"] != from
-            || saved["text"] != message
+            || saved["sender_conversation"] != body["sender_conversation"]
+            || crew_store::mail::original_text(&saved) != Some(message)
             || saved["kind"] != body["kind"]
             || task.as_deref() != body["task_id"].as_str()
         {
             return Err("mail_id_conflict".into());
         }
-        if saved["delivery_route"] != mail_route {
+        let route = if saved["late"] == true {
+            "inbox"
+        } else {
+            expected_route
+        };
+        if saved["delivery_route"] != route {
             return Err("stream_mail_existing_inbox_route".into());
         }
-        return Ok(json!({"outcome":"noop","mail_id":id,"delivery":mail_route}));
+        return Ok(json!({"outcome":"noop","mail_id":id,"delivery":route}));
     }
     let row = stream(c, n)?;
-    route(c, &row)?;
-    let mut mail = json!({"id":id,"to":to,"from":from,"text":message,
-        "kind":kind,"admitted_at":at,"delivery_route":mail_route});
+    let mut mail = json!({"id":id,"to":to,"from":from,"text":message,"kind":kind,"admitted_at":at});
+    if body["sender_conversation"].is_string() {
+        mail["sender_conversation"] = body["sender_conversation"].clone();
+    }
+    let delivery = crew_store::mail::classify_delivery(c, &mut mail, kind)?;
+    if mail["late"] != true {
+        route(c, &row)?;
+    }
     if delivery == "passive" {
+        mail["delivery_route"] = json!("inbox");
         c.execute(
-            "INSERT INTO mail(id,recipient,row,body_hash,delivery) VALUES(?,?,?,?,?)",
-            params![id, to, mail.to_string(), hash(message), delivery],
+            "INSERT INTO mail(id,recipient,row,body_hash,delivery,task_id) VALUES(?,?,?,?,?,?)",
+            params![
+                id,
+                to,
+                mail.to_string(),
+                hash(text(&mail, "text")?),
+                delivery,
+                body["task_id"].as_str()
+            ],
         )?;
-        return Ok(
-            json!({"outcome":"queued","mail_id":id,"delivery":mail_route,"reason":"passive"}),
-        );
+        return Ok(json!({"outcome":"queued","mail_id":id,"delivery":"inbox","reason":"passive"}));
     }
     let other_effect: bool = c.query_row(
         "SELECT EXISTS(SELECT 1 FROM meta WHERE (key GLOB 'stream-launch:*' OR key GLOB 'stream-continuation:*')
@@ -307,6 +388,10 @@ pub(super) fn prepare(c: &Connection, id: &str, body: &Value, at: &str, ms: i64)
     if ["closed", "retired"].contains(&row["state"].as_str().unwrap_or("")) {
         return Ok(wait("stream_closed"));
     }
+    if crew_store::mail::replacing_conversation(&row) {
+        return Ok(json!({"outcome":"stream_mail_idle","handled":false}));
+    }
+    defer_notifications(c, n, &row)?;
     if body["observation"].is_object() {
         let observed_ms = body["observation"]["observed_at"]
             .as_str()
@@ -319,6 +404,14 @@ pub(super) fn prepare(c: &Connection, id: &str, body: &Value, at: &str, ms: i64)
         {
             return Ok(wait("stale_observation"));
         }
+        super::governors::chatgpt_notices(
+            c,
+            n,
+            &row["mode"],
+            &body["observation"]["provider_notices"],
+            at,
+            ms,
+        )?;
         row["mail_check"] = json!({"complete":complete(&body["observation"],&row,ms),"at_ms":ms,"observed_ms":observed_ms});
         put_stream(c, n, &row)?;
     }
@@ -367,8 +460,9 @@ pub(super) fn prepare(c: &Connection, id: &str, body: &Value, at: &str, ms: i64)
         return Ok(wait("turn_not_complete"));
     }
     let identity = hash(id);
+    let conversation = crew_store::mail::conversation(&row).ok_or("stream_binding")?;
     let mut message = format!(
-        "Crew mail batch {identity} for chatgpt:{n}.\nContinue in this conversation and act on the following addressed messages.\n"
+        "Crew mail batch {identity} for chatgpt:{n}.\nUse --conversation with the value {conversation} on crew send, done, meta, queue and job run commands from this conversation.\nContinue in this conversation and act on the following addressed messages.\n"
     );
     let mut batch = Vec::new();
     for mail in mail {
@@ -421,6 +515,11 @@ pub(super) fn dispatch(c: &Connection, body: &Value, at: &str, ms: i64) -> Resul
         return Err("stream_binding".into());
     }
     route(c, &row)?;
+    defer_notifications(c, n, &row)?;
+    if !batch_available(c, &p)? {
+        retire_ready(c, &mut p, &mut row, at)?;
+        return Ok(response);
+    }
     if held(c, &row)? {
         return Ok(response);
     }
@@ -435,10 +534,6 @@ pub(super) fn dispatch(c: &Connection, body: &Value, at: &str, ms: i64) -> Resul
         stream_commands::capacity_refusal(c, row["mode"].as_str().unwrap_or("project"), n, ms)?
     {
         return Ok(refusal);
-    }
-    if !batch_available(c, &p)? {
-        retire_ready(c, &mut p, &mut row, at)?;
-        return Ok(response);
     }
     for item in p["mail"].as_array().ok_or("stream_mail_batch")? {
         let mid = text(item, "id")?;
@@ -510,8 +605,10 @@ fn accept(c: &Connection, p: &Value, proof: &Value, at: &str, ms: i64) -> Result
     row["mail_user_message_id"] = proof["user_message_id"].clone();
     row["mail_turns"] = json!(row["mail_turns"].as_u64().unwrap_or(0) + 1);
     // A fast new turn can report done before the browser callback arrives.
-    // Preserve that report while still binding the accepted prompt identity.
-    let already_done = row["state"] == "done";
+    // Also settle job-only sends granted by an older Core without forgetting
+    // the done state that preceded the grant's temporary "unconfirmed" state.
+    let already_done =
+        row["state"] == "done" || (p["previous_state"] == "done" && notification_batch(c, p)?);
     let activity = proof["activity"]
         .as_str()
         .or_else(|| proof["state"].as_str())
@@ -538,6 +635,7 @@ fn accept(c: &Connection, p: &Value, proof: &Value, at: &str, ms: i64) -> Result
         "continuation_pending",
         "pending_url",
         "mail_check",
+        "legacy_report_tracking",
     ] {
         row.as_object_mut().unwrap().remove(field);
     }
@@ -545,6 +643,7 @@ fn accept(c: &Connection, p: &Value, proof: &Value, at: &str, ms: i64) -> Result
         row.as_object_mut().unwrap().remove("summary");
     }
     stream_commands::record_liveness(&mut row, activity, &proof["observed_at"], ms);
+    defer_notifications(c, n, &row)?;
     put_stream(c, n, &row)?;
     Ok(())
 }
@@ -578,6 +677,14 @@ pub(super) fn result(
     if !["attempted", "uncertain"].contains(&p["stage"].as_str().unwrap_or("")) {
         // Exact readback can precede a delayed original callback. Keep its own acknowledgement.
         if !reconcile && p["stage"] == "confirmed" {
+            super::governors::chatgpt_notices(
+                c,
+                text(&p, "name")?,
+                &p["mode"],
+                &proof["provider_notices"],
+                at,
+                ms,
+            )?;
             let response = json!({"outcome":"stream_mail_result","stage":"confirmed"});
             p["result_hash"] = json!(hash(&proof.to_string()));
             p["response"] = response.clone();
@@ -585,6 +692,16 @@ pub(super) fn result(
             return Ok(response);
         }
         return Err("stream_action_stage".into());
+    }
+    if !reconcile {
+        super::governors::chatgpt_notices(
+            c,
+            text(&p, "name")?,
+            &p["mode"],
+            &proof["provider_notices"],
+            at,
+            ms,
+        )?;
     }
     let ok = confirmed(&p, proof) && (reconcile || (proof["ok"] == true && proof["sent"] != false));
     if reconcile && !ok {
@@ -616,8 +733,11 @@ pub(super) fn result(
         if !["closed", "retired"].contains(&row["state"].as_str().unwrap_or(""))
             && row["tracking_id"] == p["tracking_id"]
         {
-            row["state"] = p["previous_state"].clone();
+            if row["state"] != "done" {
+                row["state"] = p["previous_state"].clone();
+            }
             row.as_object_mut().unwrap().remove("continuation_request");
+            defer_notifications(c, n, &row)?;
             put_stream(c, n, &row)?;
         }
     }

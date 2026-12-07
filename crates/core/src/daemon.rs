@@ -67,25 +67,14 @@ fn config(path: &Path, state: &Path) -> Result<Config, Error> {
         unit.validate()?;
     }
     if let Some(native) = &value.native {
-        native.validate(state)?;
+        native.validate_paths(state)?;
     }
     if let Some(automation) = &value.automation {
         automation.validate()?;
     }
     Ok(value)
 }
-pub fn serve(state: &Path, path: &Path) -> Result<(), Error> {
-    let config = config(path, state)?;
-    let mut core = Core::open_with_bootstrap(
-        state,
-        Clock::System,
-        config.lead_bootstrap_mail,
-        config.owner_posts,
-        config.detached_jobs,
-    )?;
-    core.automations = config.automation.as_ref().is_some_and(|a| a.enabled);
-    let mut configured = false;
-    let mut jobs = crate::automation::Jobs::new(config.native.as_ref());
+fn private_state(state: &Path) -> Result<(), Error> {
     let metadata = fs::symlink_metadata(state).map_err(|_| Error::from("state"))?;
     if metadata.uid() != unsafe { libc::getuid() }
         || metadata.mode() & 0o077 != 0
@@ -94,6 +83,39 @@ pub fn serve(state: &Path, path: &Path) -> Result<(), Error> {
     {
         return Err("private_state".into());
     }
+    Ok(())
+}
+
+pub fn serve(state: &Path, path: &Path) -> Result<(), Error> {
+    let config = config(path, state)?;
+    if !matches!(fs::symlink_metadata(state), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+    {
+        private_state(state)?;
+    }
+    let mut core = Core::open_unticked(
+        state,
+        Clock::System,
+        config.lead_bootstrap_mail,
+        config.owner_posts,
+        config.detached_jobs,
+    )?;
+    private_state(state)?;
+    if let Some(native) = &config.native {
+        let mut invalid = false;
+        for pin in native.runtime_pins() {
+            let failure = pin.validation_failure();
+            core.report_runtime_pin(&pin, failure.as_deref(), false)?;
+            invalid |= failure.is_some();
+        }
+        if invalid {
+            return Err("native_pin".into());
+        }
+    }
+    core.automations = config.automation.as_ref().is_some_and(|a| a.enabled);
+    core.parked_config = config.native.clone();
+    let mut configured = false;
+    let mut jobs = crate::automation::Jobs::new(config.native.as_ref());
+    let mut stream_closes = crate::stream_close::Worker::default();
     // The exclusive authority lock is already held, before removing or binding a socket.
     let endpoint = state.join("core.sock");
     if endpoint.exists() {
@@ -161,6 +183,10 @@ pub fn serve(state: &Path, path: &Path) -> Result<(), Error> {
                     }
                 }
                 core.tick()?;
+                stream_closes.tick(
+                    &mut core,
+                    config.automation.as_ref().map(|a| a.adapter_root.as_path()),
+                )?;
                 if let Some(automation) = &config.automation {
                     jobs.tick(&mut core, automation)?;
                 }

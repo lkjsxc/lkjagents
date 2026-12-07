@@ -73,9 +73,41 @@ export function idleFor(fromMs: number, now = Date.now()): string {
   return `${Math.floor(s / 86400)} d`;
 }
 
+/** Compact duration without "ago": "45s", "12m", "2h 14m", "3d 4h". */
+export function compactDuration(diffMs: number): string {
+  const total = Math.max(0, Math.floor(diffMs / 1000));
+  if (total < 60) return `${total}s`;
+  const mins = Math.floor(total / 60);
+  if (mins < 60) return `${mins}m`;
+  const hours = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  if (hours < 24) return remMins > 0 ? `${hours}h ${remMins}m` : `${hours}h`;
+  const days = Math.floor(hours / 24);
+  const remHours = hours % 24;
+  return remHours > 0 ? `${days}d ${remHours}h` : `${days}d`;
+}
+
+/** Exact local timestamp: "2026-12-04 23:41:05". */
+export function localTimestamp(ms: number): string {
+  const d = new Date(ms);
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
 export function interval(seconds: number): string {
   if (seconds % 86400 === 0) return `${seconds / 86400} d`;
   if (seconds % 3600 === 0) return `${seconds / 3600} h`;
   if (seconds % 60 === 0) return `${seconds / 60} min`;
   return `${seconds} s`;
+}
+
+/** A wait deadline is wire UTC, displayed in the viewer's own time zone. */
+export function localWaitReason(reason: string | null | undefined): string | null {
+  if (!reason) return null;
+  const prefix = "waiting for quota until ";
+  if (!reason.startsWith(prefix)) return reason;
+  const ms = parseTime(reason.slice(prefix.length));
+  if (ms === null) return reason;
+  const date = new Date(ms), today = new Date();
+  const clock = `${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  return prefix + (date.toDateString() === today.toDateString() ? clock : `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${clock}`);
 }

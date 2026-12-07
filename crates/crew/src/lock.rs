@@ -27,6 +27,9 @@ pub struct Args {
     /// Maximum seconds to wait. Zero tries once. By default, wait until acquired.
     #[arg(long, value_name = "SECONDS")]
     wait: Option<u64>,
+    /// Join the priority lane ahead of ordinary blocking waiters.
+    #[arg(long)]
+    priority: bool,
     #[arg(last = true, required = true, requires = "name", value_name = "CMD")]
     command: Vec<OsString>,
     #[command(subcommand)]
@@ -86,7 +89,12 @@ struct Record {
     file: FileId,
     since_ns: u128,
     holding: bool,
+    #[serde(default)]
+    priority: bool,
     participant: Participant,
+    // Derived from the OFD-witnessed filename, never trusted from its JSON.
+    #[serde(skip)]
+    identity: Option<(u64, u64)>,
 }
 
 #[derive(Serialize)]
@@ -94,6 +102,7 @@ struct Observed {
     #[serde(flatten)]
     participant: Participant,
     elapsed_seconds: u128,
+    priority: bool,
 }
 
 #[derive(Serialize)]
@@ -240,6 +249,15 @@ fn byte_lock(
 }
 
 fn records(dir: &Path, file: &File, own: Option<&RecordPath>) -> io::Result<Vec<Record>> {
+    read_records(dir, file, own, true)
+}
+
+fn read_records(
+    dir: &Path,
+    file: &File,
+    own: Option<&RecordPath>,
+    cleanup: bool,
+) -> io::Result<Vec<Record>> {
     match check_private_dir(dir) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -262,7 +280,9 @@ fn records(dir: &Path, file: &File, own: Option<&RecordPath>) -> io::Result<Vec<
         let parts: Vec<_> = stem.split('_').collect();
         let [record_boot, namespace, pid, ticks] = parts.as_slice() else {
             // Old telemetry has no cross-namespace ownership witness.
-            let _ = fs::remove_file(path);
+            if cleanup {
+                let _ = fs::remove_file(path);
+            }
             continue;
         };
         let Ok(pid) = pid.parse::<u32>() else {
@@ -276,7 +296,9 @@ fn records(dir: &Path, file: &File, own: Option<&RecordPath>) -> io::Result<Vec<
             || ticks.parse::<u64>().is_err()
             || !record_lock(file, stem, libc::F_OFD_GETLK)?
         {
-            let _ = fs::remove_file(path);
+            if cleanup {
+                let _ = fs::remove_file(path);
+            }
             continue;
         }
         if ext == "json" {
@@ -290,8 +312,9 @@ fn records(dir: &Path, file: &File, own: Option<&RecordPath>) -> io::Result<Vec<
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error),
             };
-            let record: Record = serde_json::from_reader(io::BufReader::new(bytes))?;
+            let mut record: Record = serde_json::from_reader(io::BufReader::new(bytes))?;
             if record.file == id && record.participant.pid == pid {
+                record.identity = namespace.parse().ok().zip(ticks.parse().ok());
                 records.push(record);
             }
         }
@@ -389,11 +412,12 @@ fn observe(record: Record, now: u128) -> Observed {
     Observed {
         participant: record.participant,
         elapsed_seconds: (now.saturating_sub(record.since_ns)) / 1_000_000_000,
+        priority: record.priority,
     }
 }
 
-fn waiter_order(record: &Record) -> (u128, u32) {
-    (record.since_ns, record.participant.pid)
+fn waiter_order(record: &Record) -> (bool, u128, u32) {
+    (!record.priority, record.since_ns, record.participant.pid)
 }
 
 fn recorded_holder(records: &mut Vec<Record>, id: FileId, pid: Option<u32>, now: u128) -> Holder {
@@ -466,6 +490,147 @@ fn snapshot(
     })
 }
 
+fn roster_job_id(cgroup: &str) -> Option<&str> {
+    cgroup.lines().find_map(|line| {
+        let unit = line.strip_prefix("0::/system.slice/")?.split('/').next()?;
+        let id = unit.strip_prefix("crew-job-")?.strip_suffix(".service")?;
+        (id.len() == 64
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+        .then_some(id)
+    })
+}
+
+// A native seat can run in a child PID namespace. Resolve the recorded
+// namespace-local PID before checking its cgroup from the observer's /proc.
+fn waiter_cgroup(waiter: &Record) -> Option<String> {
+    let (namespace, ticks) = waiter.identity?;
+    let pid = waiter.participant.pid;
+    let for_pid = |visible: u32| {
+        let proc = PathBuf::from(format!("/proc/{visible}"));
+        if fs::metadata(proc.join("ns/pid")).ok()?.ino() != namespace
+            || process_start(visible).ok()?? != ticks
+        {
+            return None;
+        }
+        let status = fs::read_to_string(proc.join("status")).ok()?;
+        let local = status
+            .lines()
+            .find_map(|line| line.strip_prefix("NSpid:"))?
+            .split_whitespace()
+            .last()?
+            .parse::<u32>()
+            .ok()?;
+        if local != pid {
+            return None;
+        }
+        let group = fs::read_to_string(proc.join("cgroup")).ok()?;
+        (process_start(visible).ok().flatten() == Some(ticks)).then_some(group)
+    };
+    if fs::metadata("/proc/self/ns/pid").ok()?.ino() == namespace {
+        return for_pid(pid);
+    }
+    fs::read_dir("/proc")
+        .ok()?
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+        .find_map(for_pid)
+}
+
+/// Read-only lock roster projection. Never exposes the participant argv, cwd,
+/// PID, or raw metadata; never acquires the lock or removes stale records.
+pub(crate) fn roster_waits(state: &Path) -> crew_observe::LockWaits {
+    let mut result = BTreeMap::new();
+    let Some(home) = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    else {
+        return result;
+    };
+    if state != home.join(".local/state/crew") {
+        return result;
+    }
+    let dir = home.join(".local/state/crew/locks");
+    let Ok(owners) = kernel_holders() else {
+        return result;
+    };
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return result;
+    };
+    let Ok(now) = boottime_ns() else {
+        return result;
+    };
+    for entry in entries.flatten() {
+        let filename = entry.file_name();
+        let Some(name) = filename
+            .to_str()
+            .and_then(|s| s.strip_suffix(".lock"))
+            .and_then(|s| lock_name(s).ok())
+        else {
+            continue;
+        };
+        let Ok(file) = open_lock(&entry.path(), false) else {
+            continue;
+        };
+        let Ok(metadata) = file.metadata() else {
+            continue;
+        };
+        let kernel_holder = owners.contains_key(&FileId::from(metadata));
+        let Ok(records) = read_records(
+            &dir.join(format!("{name}.lock.records")),
+            &file,
+            None,
+            false,
+        ) else {
+            continue;
+        };
+        // Each retained holding record is independently fenced by its OFD byte lock;
+        // /proc/locks can be filtered by PID namespace. Never probe by taking flock.
+        if !kernel_holder && !records.iter().any(|r| r.holding) {
+            continue;
+        }
+        let mut holders = records.iter().filter(|r| r.holding);
+        let owner = holders
+            .next()
+            .filter(|r| crew_web::dto::valid_name(&r.participant.seat));
+        let owner = owner.filter(|_| holders.next().is_none());
+        let reason = if let Some(owner) = owner {
+            let seconds = now.saturating_sub(owner.since_ns) / 1_000_000_000;
+            let elapsed = if seconds >= 60 {
+                format!("{} min", seconds / 60)
+            } else {
+                format!("{seconds} s")
+            };
+            format!(
+                "waiting for lock {name} (held by {}, {elapsed})",
+                owner.participant.seat
+            )
+        } else {
+            format!("waiting for lock {name} (holder unobserved)")
+        };
+        for waiter in records
+            .iter()
+            .filter(|r| !r.holding && crew_web::dto::valid_name(&r.participant.seat))
+        {
+            // A job inherits CREW_NAME from its submitting seat. Attribute by
+            // the witnessed process identity and its kernel unit, not that name.
+            let Some(group) = waiter_cgroup(waiter) else {
+                continue;
+            };
+            let key = match roster_job_id(&group) {
+                Some(id) => format!("job:{id}"),
+                None => waiter.participant.seat.clone(),
+            };
+            result.entry(key).or_insert_with(|| crew_observe::LockWait {
+                reason: reason.clone(),
+                since: waiter.participant.started_at.to_rfc3339(),
+            });
+        }
+    }
+    result
+}
+
 fn describe(person: &Observed) -> String {
     let p = &person.participant;
     format!(
@@ -529,30 +694,43 @@ fn print_status(dir: &Path, name: Option<String>, json: bool) -> io::Result<()> 
                 .map_or_else(|| "free".into(), describe_holder);
             writeln!(stdout, "{}: {holder}", status.name)?;
             for waiter in status.waiters {
-                writeln!(stdout, "  waiter {}", describe(&waiter))?;
+                let lane = if waiter.priority {
+                    "priority"
+                } else {
+                    "ordinary"
+                };
+                writeln!(stdout, "  waiter [{lane}] {}", describe(&waiter))?;
             }
         }
     }
     stdout.flush()
 }
 
-fn enter_queue(
+fn poll_queue(
     file: &File,
     records_dir: &Path,
     path: &RecordPath,
     record: &mut Record,
+    queued: bool,
+    remaining: impl FnOnce() -> bool,
 ) -> io::Result<Option<bool>> {
     const QUEUE_BYTE: i64 = 1;
-    // A process lock keeps this short guard distinct from adjacent OFD witnesses.
+    // Serialize publication and the head's flock attempt. Otherwise a waiter
+    // could use an earlier queue snapshot after a priority waiter joins.
     if byte_lock(file, libc::F_SETLK, QUEUE_BYTE, libc::F_WRLCK)?.is_none() {
         return Ok(None);
     }
-    let entered = (|| {
-        let latest = records(records_dir, file, Some(path))?
-            .into_iter()
-            .filter(|other| !other.holding)
-            .map(|other| other.since_ns)
-            .max();
+    let polled = (|| {
+        let records = records(records_dir, file, Some(path))?;
+        let mut waiters = records.iter().filter(|other| !other.holding);
+        if queued {
+            let head = waiters.all(|other| waiter_order(record) < waiter_order(other));
+            return Ok(head && remaining() && try_lock(file)?);
+        }
+        let latest = waiters.map(|other| other.since_ns).max();
+        if !remaining() {
+            return Ok(false);
+        }
         if latest.is_none() && try_lock(file)? {
             return Ok(true);
         }
@@ -564,7 +742,7 @@ fn enter_queue(
         Ok(false)
     })();
     byte_lock(file, libc::F_SETLK, QUEUE_BYTE, libc::F_UNLCK)?;
-    entered.map(Some)
+    polled.map(Some)
 }
 
 fn report_contention(
@@ -607,20 +785,17 @@ fn acquire(
     let limit = limit.unwrap_or(Duration::MAX);
     let mut queued = false;
     while start.elapsed() < limit {
-        if queued {
-            let older_waiter = records(records_dir, file, Some(path))?
-                .iter()
-                .any(|other| !other.holding && waiter_order(other) < waiter_order(record));
-            if !older_waiter && start.elapsed() < limit && try_lock(file)? {
-                return Ok(true);
-            }
-        } else if let Some(acquired) = enter_queue(file, records_dir, path, record)? {
+        if let Some(acquired) = poll_queue(file, records_dir, path, record, queued, || {
+            start.elapsed() < limit
+        })? {
             if acquired {
                 return Ok(true);
             }
-            queued = true;
-            report_contention(file, records_dir, path, record, name);
-            continue;
+            if !queued && start.elapsed() < limit {
+                queued = true;
+                report_contention(file, records_dir, path, record, name);
+                continue;
+            }
         }
         thread::sleep(
             limit
@@ -647,6 +822,9 @@ fn run_command<L>(
         file: file.metadata()?.into(),
         since_ns: boottime_ns()?,
         holding: false,
+        priority: args.priority
+            || std::env::var_os("CREW_LOCK_PRIORITY").is_some_and(|lock| lock == name.as_str()),
+        identity: None,
         participant: Participant {
             pid,
             seat: crate::operations::whoami(),
@@ -757,6 +935,8 @@ mod tests {
             file: file.metadata().unwrap().into(),
             since_ns: boottime_ns().unwrap(),
             holding: true,
+            priority: false,
+            identity: None,
             participant: Participant {
                 pid: process::id(),
                 seat: "fixture".into(),
@@ -800,16 +980,16 @@ mod tests {
 import os, sys, time
 from pathlib import Path
 
-ready, release = map(Path, sys.argv[1:])
-fds = []
-for fd in os.listdir('/proc/self/fd'):
+ready, release, lock = map(Path, sys.argv[1:])
+lock_fds = []
+for fd in Path('/proc/self/fd').iterdir():
     try:
-        os.readlink('/proc/self/fd/' + fd)
+        if fd.samefile(lock):
+            lock_fds.append(fd.name)
     except FileNotFoundError:
         continue
-    fds.append(int(fd))
 witness = ready.with_suffix('.pending')
-witness.write_text(','.join(map(str, sorted(fds))))
+witness.write_text(','.join(sorted(lock_fds)))
 witness.rename(ready)
 deadline = time.monotonic() + 5
 while not release.exists():
@@ -826,16 +1006,18 @@ while not release.exists():
                     Args {
                         name: Some("fixture".into()),
                         wait: None,
+                        priority: false,
                         action: None,
                         command: [
                             "/usr/bin/env".into(),
                             "/bin/sh".into(),
                             "-c".into(),
-                            "exec /usr/bin/python3 -c \"$1\" \"$2\" \"$3\"".into(),
+                            "exec /usr/bin/python3 -c \"$@\"".into(),
                             "sh".into(),
                             command.into(),
                             ready.as_os_str().into(),
                             release.as_os_str().into(),
+                            lock.as_os_str().into(),
                         ]
                         .into(),
                     },
@@ -864,7 +1046,11 @@ while not release.exists():
             let free = raw_flock();
             fs::remove_dir_all(&dir).unwrap();
 
-            assert_eq!(observed.unwrap(), "0,1,2");
+            assert_eq!(
+                observed.unwrap(),
+                "",
+                "named lock descriptor reached the child"
+            );
             assert_eq!(contended, Some(1));
             assert_eq!(status, 0);
             assert_eq!(free, Some(0));

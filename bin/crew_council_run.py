@@ -121,10 +121,10 @@ def gemini_answer(state, packet, directory):
 
     # Keep the common packet byte-for-byte at the start of the single-line composer input.
     envelope = closing_request(packet.decode("utf-8"), separator=" ")
-    result = request("web", "neon", envelope, directory, base=state / "gemini",
+    result = request("task", "neon", envelope, directory, base=state / "gemini",
                      max_seconds=TIMEOUT, browser="local", exact=True, meta_format="plain")
     if result["state"] != "readable":
-        raise RuntimeError(f"Gemini ended with {result['state']}")
+        raise RuntimeError(result.get("reason") or f"Gemini ended with {result['state']}")
     return read_bytes(directory / "01.raw.md", MAX_RESULT)
 
 
@@ -227,7 +227,8 @@ def advance(state, run, packet, source, args, claude_limited, claude_admit, file
     gemini_result = dirs["gemini-web"] / "01.result.json"
     if file_gemini_meta is not None and gemini_result.is_file():
         # A resume can finish local delivery from the owned result using its existing turn key.
-        file_gemini_meta("web", json.loads(read_bytes(gemini_result, MAX_RESULT)))
+        result = json.loads(read_bytes(gemini_result, MAX_RESULT))
+        file_gemini_meta(result.get("app"), result)
     routes = {phase: route_status(dirs[phase], waiting[phase]) for phase in COUNCIL}
     merge_path = run / "merge.json"
     merge_reason = "awaiting all three independent answers"

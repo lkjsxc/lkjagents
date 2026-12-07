@@ -39,6 +39,12 @@ def main():
     (assets/"package.json").chmod(0o444)
     shutil.copyfile(args.binary.resolve(),out/"crew")
     (out/"crew").chmod(0o555)
+    # Keep the notices with both standalone binaries and binaries embedding the UI.
+    for relative in ("LICENSE", "NOTICE", "web/src/fonts/OFL.txt"):
+        target = out / relative
+        target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        shutil.copyfile(ROOT / relative, target)
+        target.chmod(0o444)
     files={}
     for path in sorted(out.rglob("*")):
         if path.is_file():

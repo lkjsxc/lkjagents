@@ -48,7 +48,23 @@ export function parseHash(hash: string): Route | null {
       return p;
     }
   });
-  return { page: parts[0] ?? "agents", parts: parts.slice(1), params: new URLSearchParams(qs) };
+  const page = parts[0] ?? "agents";
+  if (page === "post") return { page: "timeline", parts: [], params: new URLSearchParams(qs) };
+  return { page, parts: parts.slice(1), params: new URLSearchParams(qs) };
+}
+
+/** Turn a deep link back into a route when it addresses this copy of the app. */
+export function appRouteHref(raw: string): string | null {
+  try {
+    const url = new URL(raw, window.location.href);
+    const here = window.location;
+    if (url.origin === here.origin && url.pathname === here.pathname &&
+        (!url.search || url.search === here.search) &&
+        url.hash.startsWith("#/") && parseHash(url.hash)) return url.hash;
+  } catch {
+    // Invalid URLs are left to the caller's ordinary link handling.
+  }
+  return null;
 }
 
 /** Is the layout the phone one (below 760 px)? One focused tile then fills the screen. */

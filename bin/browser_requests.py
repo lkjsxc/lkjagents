@@ -103,9 +103,18 @@ DISPATCH_CLICK = r'''
      if (!await allowed() || await button.count() !== 1 || await button.isDisabled()) return refused();
    } catch { return refused(); }
    try {
-     const clicked = await button.evaluate((control, {allowContainerHit,visibility,url}) => {
+     const clicked = await button.evaluate((control, {allowContainerHit,visibility,url,taskMode}) => {
        if (url && location.href !== url) return false;
        if (visibility && document.visibilityState !== visibility) return false;
+       if (taskMode !== undefined) {
+         const toggles = [...document.querySelectorAll('button[aria-pressed]')].filter(button =>
+           button.getClientRects().length && getComputedStyle(button).visibility === "visible");
+         const byLabel = label => toggles.filter(button => (button.getAttribute("aria-label") || button.innerText).trim() === label);
+         if (taskMode || byLabel("Task").length) {
+           const choice = byLabel(taskMode ? "Task" : "Chat");
+           if (choice.length !== 1 || choice[0].getAttribute("aria-pressed") !== "true") return false;
+         }
+       }
        if (control.matches(':disabled,[aria-disabled="true"]') || control.closest('[inert]')) return false;
        // Hidden tabs do not reliably complete Playwright's pointer actionability checks.
        // Check the hit target before clicking so a dialog cannot be bypassed.

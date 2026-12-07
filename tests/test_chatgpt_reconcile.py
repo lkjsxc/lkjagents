@@ -69,6 +69,47 @@ class ReconcileTests(unittest.TestCase):
         from browser_requests import chatgpt_prompt_counts
         self.assertEqual(chatgpt_prompt_counts(chatgpt.LOG, original['started'][:10])['Pro'], [1, 0])
 
+    def test_uncertain_submit_retains_the_checkpoint_url_for_readback(self):
+        self.args.mode, self.args.project = 'xhigh', None
+        url = 'https://chatgpt.com/c/' + 'b' * 32
+
+        def dispatch(*_, before_action, on_checkpoint, **kwargs):
+            before_action()
+            on_checkpoint({'out': {'url': url, 'sent': 'clicked', 'clicked_at': '2026-12-07T00:00:00Z'}})
+            return None, 'browser disconnected after the checkpoint'
+
+        with patch.object(chatgpt, 'session', side_effect=dispatch), \
+             patch('crew_callbacks.call', side_effect=RuntimeError('Core unavailable')):
+            self.assertEqual(chatgpt.submit(self.args), 1)
+        result = json.loads(self.output.getvalue().splitlines()[-1])
+        self.assertEqual((result['ok'], result['why'], result['url']), (False, 'uncertain', url))
+        self.assertEqual(chatgpt.recorded()[0]['url'], url)
+        self.assertEqual(json.loads(chatgpt.pending_send('submit', MESSAGE).read_text())['url'], url)
+        with patch.object(chatgpt, 'session', return_value=(self.matched(), None)) as browser:
+            self.assertEqual(chatgpt.reconcile(self.args), 0)
+        self.assertIn('"url": "' + url + '"', browser.call_args.args[0])
+        self.assertEqual(chatgpt.recorded()[-1]['readback']['url'], url)
+
+    def test_uncertain_dispatch_outputs_browser_evidence_when_settlement_is_unacknowledged(self):
+        adapter = runpy.run_path(str(fixtures.ROOT / 'bin/crew-adapters'))['main'].__globals__
+        observed = {'ok': False, 'why': 'uncertain', 'url': URL, 'message_sha256': 'd' * 64}
+
+        def callback(operation, body):
+            if operation == 'stream-begin':
+                return {'outcome': 'stream_reserved', 'launch': body['request_id']}
+            if operation == 'stream-dispatch':
+                return {'outcome': 'stream_dispatch', 'launch': body['launch'], 'permit': True}
+            self.assertEqual(operation, 'stream-result')
+            raise RuntimeError('Core unavailable')
+
+        with patch.dict(adapter, crew_callbacks=SimpleNamespace(call=callback),
+                        chatgpt_run=lambda *args, **kwargs: observed):
+            result, code = adapter['chatgpt_dispatch']('command:fixture', {'prompt_sha256': 'c' * 64}, [],
+                                                       browser='local-extension')
+        self.assertEqual(code, 2)
+        self.assertFalse(result['ok'])
+        self.assertEqual((result['url'], result['message_sha256']), (URL, observed['message_sha256']))
+
     def test_two_none_and_incomplete_matches_keep_the_original_fence(self):
         self.sent_without_url()
         for matches, reason in [([], 'no exact match'), ([URL, URL[:-1] + 'c'], 'multiple matches'),
@@ -367,14 +408,17 @@ page.evaluate=async (fn,arg)=>{{
  }}
  return evaluate(fn,arg);
 }};
-const result=JSON.parse(await submit(page));
-return {{result,failures,sends:await evaluate(()=>JSON.parse(sessionStorage.sends || '[]')),
+const checkpoint=JSON.parse(await submit(page)).checkpoint;
+const atCheckpoint={{url:checkpoint?.out.url,reopened,waits,failures}};
+const result=JSON.parse(await submit(page,checkpoint));
+return {{result,atCheckpoint,failures,sends:await evaluate(()=>JSON.parse(sessionStorage.sends || '[]')),
          draft:await evaluate(()=>sessionStorage.draft)}};
 ''')
         self.assertTrue(result['result']['ok'], result)
         self.assertEqual(result['result']['url'], saved_url)
         self.assertEqual(result['result']['user_message_id'], 'persisted')
-        self.assertGreater(result['failures'], 0)
+        self.assertEqual(result['atCheckpoint'], {'url': saved_url, 'reopened': False, 'waits': 3, 'failures': 0})
+        self.assertEqual(result['failures'], 0)
         self.assertEqual(result['sends'], [MESSAGE])
         self.assertEqual(result['draft'].strip(), '')
 

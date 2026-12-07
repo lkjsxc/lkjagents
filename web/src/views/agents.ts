@@ -6,7 +6,7 @@ import { LiveView, getJson } from "../api";
 import { ownerPostAvailable } from "../capabilities";
 import { h, replace } from "../dom";
 import { href, type PageContext } from "../nav";
-import { TERMINAL, closedRow, geminiRow, jobRow, nativeRow, rosterHead, rosterRow, streamRow, treeRows, type RosterRow } from "../roster";
+import { isHistory, closedRow, geminiRow, jobRow, nativeRow, rosterHead, rosterRow, streamRow, treeRows, type RosterRow } from "../roster";
 import { parseTime } from "../time";
 import type { AgentRow, AgentsData, ProviderJob, RosterList, Snapshot, Source, StreamRow } from "../types";
 import { type Scope, SourceLine } from "../ui";
@@ -19,7 +19,7 @@ export function mountAgents(ctx: PageContext): void {
   mountList(body, ctx.scope);
 }
 
-type Closed = { name: string; closed: string };
+type Closed = { name: string; started?: string | null; closed: string; state?: string };
 const LISTS: RosterList[] = ["agents", "streams", "jobs", "closed_recent"];
 
 function mountList(body: HTMLElement, scope: Scope): void {
@@ -28,7 +28,7 @@ function mountList(body: HTMLElement, scope: Scope): void {
   const history = h("div", { class: "closed", "data-history": "" });
   // The owner floats around the crew rather than sitting above lead as a node.
   const owner = h("div", { class: "owner-float", "data-owner": "" }, h("span", { class: "owner-pill" }, "owner"),
-    h("span", { class: "muted" }, "talks with the crew in ", ownerPostAvailable() ? h("a", { href: href("post") }, "Chat") : "Chat"));
+    h("span", { class: "muted" }, "talks with the crew in ", ownerPostAvailable() ? h("a", { href: href("timeline") }, "Chat") : "Chat"));
 
   const agents = new Map<string, AgentRow>();
   const streamRows = new Map<string, StreamRow>();
@@ -38,9 +38,12 @@ function mountList(body: HTMLElement, scope: Scope): void {
   let paging = false;
   let pageError: string | null = null;
   let queued = false;
+  let query = "";
+  const search = h("input", { type: "search", class: "roster-search", placeholder: "Search agents and history", "aria-label": "Search agents and history" });
+  search.addEventListener("input", () => { query = search.value.trim().toLowerCase(); render(); if (query && olderAvailable() && !paging) void older(); });
 
   const gemini = watchGemini(scope, sources, () => queue());
-  replace(body, sources.el, owner, table, history);
+  replace(body, sources.el, owner, search, table, history);
 
   const maps: Record<RosterList, Map<string, unknown>> = { agents, streams: streamRows, jobs, closed_recent: closedRows };
   const olderAvailable = () => LISTS.some((l) => (before[l] ?? null) !== null) || gemini.more();
@@ -65,6 +68,7 @@ function mountList(body: HTMLElement, scope: Scope): void {
     } finally {
       paging = false;
       render();
+      if (query && !pageError && olderAvailable()) window.setTimeout(() => { if (query && !paging) void older(); }, 0);
     }
   }
 
@@ -79,8 +83,9 @@ function mountList(body: HTMLElement, scope: Scope): void {
     // A closed name that is still a live row stays a live row.
     const known = new Set(all.map((r) => r.id));
     for (const c of closedRows.values()) if (!known.has(c.name)) all.push(closedRow(c));
-    const live = all.filter((r) => !TERMINAL.has(r.visual));
-    const finished = all.filter((r) => TERMINAL.has(r.visual))
+    const matches = (r: RosterRow) => !query || [r.name, r.route, r.model, r.state, r.reason, r.task, r.parent].some((x) => x?.toLowerCase().includes(query));
+    const live = all.filter((r) => !isHistory(r) && matches(r));
+    const finished = all.filter((r) => isHistory(r) && matches(r))
       .sort((a, b) => (parseTime(b.last) ?? 0) - (parseTime(a.last) ?? 0) || a.name.localeCompare(b.name));
 
     const rows = treeRows(live);
@@ -89,11 +94,11 @@ function mountList(body: HTMLElement, scope: Scope): void {
       const reg = sources.get("registry");
       const healthy = !reg || reg.state === "ok" || reg.state === "stale";
       table.appendChild(
-        h("p", { class: "empty", "data-empty": "agents" }, healthy ? "No live agents. The store has no running sessions." : "Agents cannot be listed until the sources above recover."),
+        h("p", { class: "empty", "data-empty": "agents" }, query ? "No matching live agents." : healthy ? "No live agents. The store has no running sessions." : "Agents cannot be listed until the sources above recover."),
       );
     }
 
-    const wasOpen = history.querySelector("details")?.open ?? false;
+    const wasOpen = !!query || (history.querySelector("details")?.open ?? false);
     const error = pageError ?? gemini.error();
     replace(
       history,
@@ -125,6 +130,7 @@ function mountList(body: HTMLElement, scope: Scope): void {
       before = { ...(s.data.before ?? {}) };
       pageError = null;
       render();
+      if (query && olderAvailable() && !paging) void older();
     },
     patches: (batch) => {
       for (const p of batch) {

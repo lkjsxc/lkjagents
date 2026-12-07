@@ -5,6 +5,7 @@
 // the caller resolves it to a same-origin raster preview; remote, SVG, HTML and unknown sources stay `[image: alt]`.
 
 import { append, h, type Child } from "./dom";
+import { appRouteHref } from "./nav";
 
 export type LinkResolver = (href: string) => string | null;
 /** A same-origin raster preview (`src`) and the Files page that opens it (`href`), or null to keep a placeholder. */
@@ -121,9 +122,9 @@ function cells(row: string): string[] {
 }
 
 // Inline: code spans first (their contents are literal), then links, then emphasis, then bare URLs.
-const INLINE = /(`+)([\s\S]*?[^`])\1(?!`)|!\[([^\]]*)\]\(([^)\s]*)[^)]*\)|\[([^\]]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)|<(https?:\/\/[^>\s]+)>|\*\*(.+?)\*\*|__(.+?)__|(?<![\w*])\*(?!\s)(.+?)(?<!\s)\*(?![\w*])|(?<![\w_])_(?!\s)(.+?)(?<!\s)_(?![\w_])|~~(.+?)~~|(https?:\/\/[^\s<>()]+[^\s<>().,;:!?'"])/g;
+const INLINE = /(`+)([\s\S]*?[^`])\1(?!`)|!\[([^\]]*)\]\(([^)\s]*)[^)]*\)|\[([^\]]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)|<(https?:\/\/[^>\s]+)>|\*\*(.+?)\*\*|__(.+?)__|(?<![\w*])\*(?!\s)(.+?)(?<!\s)\*(?![\w*])|(?<![\w_])_(?!\s)(.+?)(?<!\s)_(?![\w_])|~~(.+?)~~|(https?:\/\/[^\s<>()。、！？）」』]+[^\s<>().,;:!?'"。、！？）」』])/g;
 
-export function inline(text: string, refs: Refs): Child[] {
+export function inline(text: string, refs: Refs, allowLinks = true): Child[] {
   const out: Child[] = [];
   let last = 0;
   const re = new RegExp(INLINE.source, "g"); // its own cursor: emphasis and link labels recurse
@@ -131,13 +132,13 @@ export function inline(text: string, refs: Refs): Child[] {
     if (m.index > last) out.push(unescape(text.slice(last, m.index)));
     last = re.lastIndex;
     if (m[1]) out.push(h("code", null, m[2]!.replace(/^ (.*) $/, "$1")));
-    else if (m[4] !== undefined) out.push(image(m[3]!, m[4], refs));
-    else if (m[5] !== undefined) out.push(anchor(m[6]!, inline(m[5], refs), refs));
-    else if (m[7]) out.push(anchor(m[7], [m[7]], refs));
-    else if (m[8] !== undefined || m[9] !== undefined) out.push(h("strong", null, inline(m[8] ?? m[9]!, refs)));
-    else if (m[10] !== undefined || m[11] !== undefined) out.push(h("em", null, inline(m[10] ?? m[11]!, refs)));
-    else if (m[12] !== undefined) out.push(h("del", null, inline(m[12], refs)));
-    else if (m[13]) out.push(anchor(m[13], [m[13]], refs));
+    else if (m[4] !== undefined) out.push(allowLinks ? image(m[3]!, m[4], refs) : unescape(m[3]!));
+    else if (m[5] !== undefined) out.push(allowLinks ? anchor(m[6]!, inline(m[5], refs, false), refs) : m[0]);
+    else if (m[7]) out.push(allowLinks ? anchor(m[7], [m[7]], refs) : m[7]);
+    else if (m[8] !== undefined || m[9] !== undefined) out.push(h("strong", null, inline(m[8] ?? m[9]!, refs, allowLinks)));
+    else if (m[10] !== undefined || m[11] !== undefined) out.push(h("em", null, inline(m[10] ?? m[11]!, refs, allowLinks)));
+    else if (m[12] !== undefined) out.push(h("del", null, inline(m[12], refs, allowLinks)));
+    else if (m[13]) out.push(allowLinks ? anchor(m[13], [m[13]], refs) : m[13]);
   }
   if (last < text.length) out.push(unescape(text.slice(last)));
   return out;
@@ -146,14 +147,14 @@ export function inline(text: string, refs: Refs): Child[] {
 const unescape = (s: string): string => s.replace(/\\([\\`*_{}[\]()#+\-.!|~<>])/g, "$1");
 
 function anchor(raw: string, label: Child[], refs: Refs): HTMLElement {
+  const local = appRouteHref(raw) ?? refs.link(raw);
+  if (local) return h("a", { href: local, class: "md-link", "data-open-tab": "" }, label);
   if (/^https?:\/\//i.test(raw)) {
     try {
       const url = new URL(raw);
       return h("a", { href: url.href, target: "_blank", rel: "noopener noreferrer", class: "md-link external" }, label);
     } catch { /* falls through to text */ }
   }
-  const local = refs.link(raw);
-  if (local) return h("a", { href: local, class: "md-link" }, label);
   return h("span", { class: "md-link dead", title: raw }, label);
 }
 
@@ -166,7 +167,7 @@ function image(alt: string, raw: string, refs: Refs): HTMLElement {
   const local = raw ? refs.image(raw) : null;
   if (!local) return placeholder(alt, raw);
   const img = h("img", { class: "md-img", src: local.src, alt, loading: "lazy", decoding: "async" });
-  const a = h("a", { class: "md-img-link", href: local.href, title: alt ? `${alt} — open in Files` : "Open in Files", "data-md-image": "image" }, img);
+  const a = h("a", { class: "md-img-link", href: local.href, "data-open-tab": "", title: alt ? `${alt} — open in Files` : "Open in Files", "data-md-image": "image" }, img);
   img.addEventListener("error", () => a.replaceWith(placeholder(alt, raw, true)), { once: true });
   return a;
 }

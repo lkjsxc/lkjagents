@@ -118,6 +118,63 @@ class CrewLock(unittest.TestCase):
                 self.release(child)
         self.assertFalse(list(self.records.iterdir()))
 
+    def test_priority_acquires_next_and_preserves_ordinary_fifo(self):
+        with ExitStack() as stack:
+            holder = stack.enter_context(self.start([BINARY, "lock", "quiet", "--", *HOLD], "holder"))
+            self.ready(holder)
+            pids = []
+            ordinary = [self.queue(stack, seat, pids) for seat in ("first", "second", "third")]
+            priority = stack.enter_context(self.start(
+                [BINARY, "lock", "quiet", "--priority", "--", *HOLD], "publication",
+            ))
+            state = self.status(lambda state: len(state["waiters"]) == 4)
+            self.assertEqual(state["holder"]["pid"], holder.pid)
+            self.assertEqual(
+                [(waiter["pid"], waiter["priority"]) for waiter in state["waiters"]],
+                [(priority.pid, True), *((pid, False) for pid in pids)],
+            )
+            human = self.crew("status", "quiet")
+            self.assertEqual(human.returncode, 0, human.stderr)
+            self.assertIn('waiter [priority] "publication"', human.stdout)
+            self.assertIn('waiter [ordinary] "first"', human.stdout)
+            pending = [priority, *ordinary]
+            self.assertFalse(select.select([child.stdout for child in pending], [], [], 0.2)[0])
+            self.release(holder)
+            for child in pending:
+                self.ready(child)
+                self.assertEqual(self.status()["holder"]["pid"], child.pid)
+                self.release(child)
+        self.assertFalse(list(self.records.iterdir()))
+
+    def test_scoped_priority_inherited_by_named_lock_and_dead_priority_is_pruned(self):
+        with ExitStack() as stack:
+            holder = stack.enter_context(self.start([BINARY, "lock", "quiet", "--", *HOLD], "holder"))
+            self.ready(holder)
+            ordinary = self.queue(stack, "ordinary", [])
+            env = ["env", "CREW_LOCK_PRIORITY=quiet"]
+            other = stack.enter_context(self.start([*env, BINARY, "lock", "other", "--", *HOLD], "other"))
+            self.ready(other)
+            other_status = self.crew("status", "other", "--json")
+            self.assertEqual(other_status.returncode, 0, other_status.stderr)
+            self.assertFalse(json.loads(other_status.stdout)["holder"]["priority"])
+            first = stack.enter_context(self.start([*env, BINARY, "lock", "quiet", "--", *HOLD], "scoped"))
+            self.status(lambda state: len(state["waiters"]) == 2)
+            second = stack.enter_context(self.start([BINARY, "lock", "quiet", "--priority", "--", *HOLD], "next"))
+            state = self.status(lambda state: len(state["waiters"]) == 3)
+            self.assertEqual(
+                [(row["pid"], row["priority"]) for row in state["waiters"]],
+                [(first.pid, True), (second.pid, True), (ordinary.pid, False)],
+            )
+            first.kill()
+            self.assertEqual(first.wait(timeout=5), -signal.SIGKILL)
+            self.release(holder)
+            self.ready(second)
+            self.release(second)
+            self.ready(ordinary)
+            self.release(ordinary)
+            self.release(other)
+        self.assertFalse(list(self.records.iterdir()))
+
     def test_dead_queue_head_is_skipped_without_status_pruning(self):
         with ExitStack() as stack:
             holder = stack.enter_context(self.start([BINARY, "lock", "quiet", "--", *HOLD], "holder"))

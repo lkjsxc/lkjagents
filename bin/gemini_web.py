@@ -26,6 +26,10 @@ WEB_CONTROLS = r'''
  },expected,{timeout:5000});
  const responses = page.locator("model-response");
  const send = page.getByRole("button",{name:/^Send (?:message|prompt)$/i}).filter({visible:true});
+ const taskMode = page.getByRole("button",{name:"Task",exact:true}).filter({visible:true});
+ const chatMode = page.getByRole("button",{name:"Chat",exact:true}).filter({visible:true});
+ const selected = async control => await control.count() === 1 && await control.getAttribute("aria-pressed") === "true";
+ const modeMatches = async task => task ? await selected(taskMode) : !await taskMode.count() || await selected(chatMode);
 
  const depth = "(?:deep(?:er)?(?:\\s+(?:think(?:ing)?|reasoning))?|thinking|high(?:\\s+(?:thinking|reasoning))?)";
  const namedModel = new RegExp("^(?:Gemini\\s+)?(?:4\\s+)?(Neon|Hydrogen|Argon|Carbon)" +
@@ -82,6 +86,23 @@ WEB_MODEL = r'''
    if (await modelOptions.count()) await page.keyboard.press("Escape");
  };
 
+ const readTaskModel = async () => {
+   const active = await activeModel();
+   if (!active || !await modeMatches(true)) return null;
+   await openPicker();
+   try {
+     const checked = page.locator('[role="menuitemradio"][aria-checked="true"]:visible');
+     if (await checked.count() !== 1) return null;
+     const lines = (await checked.innerText({timeout:2500})).split("\n").map(line => line.trim());
+     const modelLabel = lines.find(line => parseModel(line)?.model === active.model);
+     if (!modelLabel) return null;
+     const level = lines.find(line => /^(?:Deeper analysis|Everyday help|High|Medium|Low|Thinking)$/i.test(line));
+     return {mode:"task",active_model:active.model,model_label:modelLabel,thinking_level:level || null};
+   } finally {
+     await dismiss();
+   }
+ };
+
  const chooseHighThinking = async () => {
    const level = page.getByRole("menuitem",{name:/^Thinking level$/i}).filter({visible:true});
    if (!await level.count()) return;
@@ -95,7 +116,7 @@ WEB_MODEL = r'''
  const selectModel = async () => {
    step = "reading the current Gemini web model";
    const active = await activeModel();
-   if (active?.model === task.model && (task.model !== "neon" || active.deep)) return;
+   if (active?.model === task.model && (task.task_mode || task.model !== "neon" || active.deep)) return;
    step = "opening the Gemini web model picker";
    await openPicker();
    step = "reading the free Gemini web model choices";
@@ -124,7 +145,7 @@ WEB_MODEL = r'''
        await page.waitForTimeout(250);
      }
    }
-   if (task.model === "neon" && !choice?.deep) {
+   if (!task.task_mode && task.model === "neon" && !choice?.deep) {
      step = "checking Gemini web thinking level";
      if (!await modelOptions.count()) await openPicker();
      await chooseHighThinking();
@@ -139,7 +160,7 @@ WEB_PREPARE = r'''async page => {
  const task = __TASK__;
  __CONTROLS__
  __CHOOSE_MODEL__
- let step = "opening a new Gemini web chat";
+ let step = task.task_mode ? "opening a new Gemini Web Task" : "opening a new Gemini web chat";
  let wrotePrompt = false;
  let writeURL;
  const fresh = async () => atGemini() && !await responses.count() &&
@@ -175,11 +196,23 @@ WEB_PREPARE = r'''async page => {
    try {
      await page.goto("https://gemini.google.com/app?hl=en",{waitUntil:"domcontentloaded",timeout:18000});
      if (!atGemini()) return await problemOrFail("the Gemini web tab changed origin");
-     await editor.waitFor({timeout:15000});
      const notice = await preflightNotice();
      if (notice) return pack(notice);
+     if (task.task_mode && (!await taskMode.waitFor({timeout:10000}).then(()=>true,()=>false) ||
+         await taskMode.count() !== 1 || await taskMode.isDisabled()))
+       return await problemOrFail("Gemini Web Task control is unavailable");
+     await editor.waitFor({timeout:15000});
      if (!await fresh() || !await empty())
        return fail("a fresh Gemini web chat with an empty composer is required");
+     if (task.task_mode) {
+       step = "selecting Gemini Web Task mode";
+       if (!await selected(taskMode)) await taskMode.evaluate(button => button.click(),null,{timeout:5000});
+       if (!await modeMatches(true)) return await problemOrFail("Gemini Web did not confirm Task mode");
+     } else if (!await modeMatches(false)) {
+       if (await chatMode.count() !== 1 || await chatMode.isDisabled()) return fail("Gemini Web Chat control is unavailable");
+       await chatMode.evaluate(button => button.click(),null,{timeout:5000});
+       if (!await modeMatches(false)) return fail("Gemini Web did not confirm Chat mode");
+     }
      const freshURL = page.url();
 
      step = "selecting " + task.model + " in Gemini web";
@@ -187,6 +220,11 @@ WEB_PREPARE = r'''async page => {
      if (!pickerVisible) return await problemOrFail("Gemini web did not show a picker for " + task.model);
      await selectModel();
      if ((await activeModel())?.model !== task.model) return fail("Gemini web did not confirm " + task.model);
+     const route = task.task_mode ? await readTaskModel() : null;
+     if (task.task_mode && route?.active_model !== task.model)
+       return await problemOrFail("Gemini Web Task did not confirm the selected " + task.model + " model");
+     if (task.required_thinking && route.thinking_level?.toLowerCase() !== task.required_thinking.toLowerCase())
+       return await problemOrFail("Gemini Web Task did not confirm the requested thinking level " + task.required_thinking);
 
      step = "preparing the Gemini web prompt";
      // The picker may have re-rendered or restored a draft while we selected it.
@@ -241,10 +279,10 @@ WEB_PREPARE = r'''async page => {
      // Large packets are checked at both boundaries, even in nonexact asks.
      if ((large || task.exact) && !await composerMatches(task.prompt))
        return fail("the Gemini web composer did not retain the whole prompt");
-     if (page.url() !== writeURL || !await fresh())
+     if (page.url() !== writeURL || !await fresh() || !await modeMatches(!!task.task_mode))
        return fail("the Gemini web chat changed while preparing the prompt");
      if (await send.isDisabled()) return fail("the Gemini web Send button is disabled");
-     return pack({state:"prepared",url:page.url(),...(large ? {verify_prompt:true} : {})});
+     return pack({state:"prepared",url:page.url(),route,...(large ? {verify_prompt:true} : {})});
    } catch (error) {
      const action = error.message.match(/^locator\.(\w+)/)?.[1];
      const detail = error.name === "GeminiModelError" ? ": " + error.message :
@@ -268,11 +306,15 @@ WEB_PREPARE = r'''async page => {
 WEB_DISPATCH = r'''async page => {
  const task = __TASK__;
  __CONTROLS__
+ __CHOOSE_MODEL__
  __DISPATCH__
  return await click(send, async () => page.url() === task.url && (await activeModel())?.model === task.model &&
+   await modeMatches(!!task.task_mode) && (!task.task_mode ||
+     JSON.stringify(await readTaskModel()) === JSON.stringify(task.route)) &&
    (!task.exact || await composerMatches(task.prompt)),
-   undefined, false, {url:task.url});
-}'''.replace("__CONTROLS__", WEB_CONTROLS)
+   task.task_mode ? "Gemini Web Task mode, model, thinking or composer changed before dispatch" : undefined,
+   false, {url:task.url,taskMode:!!task.task_mode});
+}'''.replace("__CONTROLS__", WEB_CONTROLS).replace("__CHOOSE_MODEL__", WEB_MODEL)
 
 
 # A JSON fence is rendered as a code widget, not literal Markdown. Read only

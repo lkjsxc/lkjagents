@@ -42,10 +42,12 @@ def deliver(to, source, text, push=True, *, key=None):
     return result["mail_id"]
 
 
-def record_meta(source, text, *, key=None):
+def record_meta(source, text, *, key=None, conversation=None):
     args = ["meta", "--from", source]
     if key:
         args += ["--key", key]
+    if conversation:
+        args += ["--conversation", conversation]
     result = invoke(*args, "--", text)
     return result.get("mail_id") or result["request_id"]
 
@@ -69,7 +71,7 @@ def streams():
 
 
 def observe(name, stream, result, *, watch=False):
-    keys = ("url", "ok", "state", "turn_state", "research_complete", "stop_button", "changing", "notices", "recovering", "user_message_id")
+    keys = ("url", "ok", "state", "turn_state", "research_complete", "stop_button", "changing", "notices", "recovering", "user_message_id", "provider_notices")
     observation = {key: result[key] for key in keys if key in result}
     observation.setdefault("url", stream["url"])
     if isinstance(result.get("checked"), str):

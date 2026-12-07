@@ -22,6 +22,7 @@ THIRD = URL[:-1] + "3"
 FOURTH = URL[:-1] + "4"
 FIFTH = URL[:-1] + "5"
 SIXTH = URL[:-1] + "6"
+SEVENTH = URL[:-1] + "7"
 
 HOLD_LOCK = """
 import fcntl, sys
@@ -285,7 +286,8 @@ def call(operation, payload=None):
         # Each verified provider conversation has a distinct identity within
         # its mode. Tracking a name is registration, not a seat reservation.
         self.core.seed_streams({
-            "held-pro": {"state": "working", "hold": True, "url": URL, "mode": "project"},
+            "held-pro": {"state": "working", "hold": True, "url": URL, "mode": "project",
+                         "tracking_id": "held-project-lifetime"},
             "legacy-pro": {"state": "working", "url": NEXT,
                            "started": datetime.now(timezone.utc).isoformat()},
             "finished": {"state": "done", "url": NEXT, "mode": "xhigh"},
@@ -309,8 +311,9 @@ def call(operation, payload=None):
         self.assertEqual(len(self.effects("submit")), 1)
         self.assertEqual(self.core.sql("SELECT count(*) FROM events WHERE kind='stream_dispatch'"), [(1,)])
 
-        self.core.run("done", "--from", "chatgpt:held-pro", "disposable completion")
-        self.finish(self.submit("third-pro", CREW_FIXTURE_NEXT=THIRD,
+        self.core.run("done", "--from", "chatgpt:held-pro", "--conversation",
+                      "held-project-lifetime", "disposable completion")
+        self.finish(self.submit("third-pro", CREW_FIXTURE_NEXT=SEVENTH,
                                 CREW_FIXTURE_LIVE_SUBMIT="1"), 0)
         self.assert_capacity_refused("still-full-xhigh", "xhigh", 3,
                                      {"research-one", "research-two", "research-three"})
@@ -327,7 +330,7 @@ def call(operation, payload=None):
         self.assertTrue(all("liveness" not in rows[name] for name in ("second", "third")))
 
         candidates = [self.submit(name, CREW_FIXTURE_NEXT=url, CREW_FIXTURE_LIVE_SUBMIT="1")
-                      for name, url in (("launch-two", NEXT), ("launch-three", THIRD))]
+                      for name, url in (("launch-two", FOURTH), ("launch-three", FIFTH))]
         outputs = [candidate.communicate(timeout=15) for candidate in candidates]
         self.assertEqual(sorted(candidate.returncode for candidate in candidates), [0, 1], outputs)
         winner = "launch-two" if candidates[0].returncode == 0 else "launch-three"

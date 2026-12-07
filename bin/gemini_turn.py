@@ -67,7 +67,8 @@ def turn_lock(directory):
 
 
 def save_turn(directory, identity):
-    write_artifact(directory / TURN_FILE, (json.dumps(identity, indent=2) + "\n").encode(), durable=True)
+    filename = "task-turn.json" if identity.get("route") == "task" else TURN_FILE
+    write_artifact(directory / filename, (json.dumps(identity, indent=2) + "\n").encode(), durable=True)
 
 
 WEB_PROMPT_MATCH = r"""

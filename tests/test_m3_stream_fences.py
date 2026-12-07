@@ -83,7 +83,9 @@ class StreamFenceTests(unittest.TestCase):
                   result={"ok": False, "sent": True, "why": "response disappeared"})
         self.refuses("stream-track", "stream_dispatch_fenced", name="fixture", row={"url": NEW})
         self.refuses("stream-control", "stream_fenced", name="fixture", action="rearm")
-        self.core.run("done", "--from", "chatgpt:fixture", "owned completion report")
+        report = self.core.run("done", "--from", "chatgpt:fixture", "--conversation",
+                               "fixture-tracking-fixture", "Previous conversation finished.")
+        self.assertEqual(report["outcome"], "late_report")
         # This mutant removes the replaceable projection. The historical attempt
         # must still forbid a second browser admission.
         self.seed()

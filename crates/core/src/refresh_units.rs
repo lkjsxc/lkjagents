@@ -2,13 +2,16 @@
 use crate::{Error, Result, units::Unit};
 use crew_session::LaunchSpec;
 use serde_json::{Value, json};
-use std::os::unix::ffi::OsStrExt;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
+    path::Path,
 };
 
-fn process(pid: u32) -> Result<(u32, u32, String)> {
+type Process = (u32, u32, String);
+
+fn process(pid: u32) -> Result<Process> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat"))
         .map_err(|_| Error::from("refresh_process_unknown"))?;
     let fields: Vec<_> = stat
@@ -64,6 +67,117 @@ fn members(group: &str) -> Result<BTreeSet<u32>> {
         }
     }
     Ok(found)
+}
+
+fn idle_mcp_worker(
+    proc: &Path,
+    processes: &BTreeMap<u32, Process>,
+    chain: &BTreeSet<u32>,
+    native: u32,
+    mcp_worker: &Value,
+    spec: &LaunchSpec,
+) -> Result<Option<u32>> {
+    // The idle stdio MCP worker is runtime infrastructure. Bind exactly that
+    // peer through native SO_PEERCRED, kernel ancestry, birth time and argv.
+    // Detached commands remain work even when the native reports idle.
+    // Claude can have no surviving MCP child between turns, including after
+    // a quota refusal. The complete kernel inventory then proves absence;
+    // never exempt an unidentified live descendant merely because it is idle.
+    if spec.provider == "claude" && processes.keys().all(|pid| chain.contains(pid)) {
+        return Ok(None);
+    }
+    let worker_namespace = mcp_worker["pid"].as_u64().ok_or("refresh_mcp_peer")?;
+    let worker_start = mcp_worker["start"].as_str().ok_or("refresh_mcp_peer")?;
+    let workers: Vec<_> = processes
+        .iter()
+        .filter(|(_, p)| u64::from(p.1) == worker_namespace && p.0 == native && p.2 == worker_start)
+        .map(|(pid, _)| *pid)
+        .collect();
+    if workers.len() != 1
+        || spec.argv.len() != 1
+        || spec.executable != Path::new("/usr/bin/python3")
+    {
+        return Err("refresh_mcp_peer".into());
+    }
+    let worker = workers[0];
+    let socket = spec.endpoint.with_file_name("inbox.sock");
+    let mut expected = Vec::new();
+    for argument in [
+        spec.executable.as_os_str().as_bytes(),
+        spec.argv[0].as_bytes(),
+        b"mcp",
+        socket.as_os_str().as_bytes(),
+    ] {
+        expected.extend_from_slice(argument);
+        expected.push(0);
+    }
+    if fs::read(proc.join(worker.to_string()).join("cmdline"))
+        .ok()
+        .as_deref()
+        != Some(expected.as_slice())
+        || fs::canonicalize(proc.join(worker.to_string()).join("exe"))
+            .map_err(|_| Error::from("refresh_mcp_peer"))?
+            != fs::canonicalize(&spec.executable).map_err(|_| Error::from("refresh_mcp_peer"))?
+    {
+        return Err("refresh_mcp_peer".into());
+    }
+    Ok(Some(worker))
+}
+
+fn check_descendants(
+    proc: &Path,
+    processes: &BTreeMap<u32, Process>,
+    chain: &BTreeSet<u32>,
+    native: u32,
+    spec: &LaunchSpec,
+) -> Result<Option<u32>> {
+    let mut extra = processes.keys().filter(|pid| !chain.contains(pid));
+    let Some(&pid) = extra.next() else {
+        return Ok(None);
+    };
+    // A child of the helper would also be outside the verified chain.
+    if extra.next().is_none()
+        && spec.provider == "codex"
+        && processes[&pid].0 == native
+        && idle_codex_helper(proc, native, pid, &spec.endpoint)
+    {
+        return Ok(Some(pid));
+    }
+    Err("refresh_native_descendants_busy".into())
+}
+
+fn idle_codex_helper(proc: &Path, native: u32, pid: u32, endpoint: &Path) -> bool {
+    let Some(root) = endpoint.parent().and_then(Path::parent) else {
+        return false;
+    };
+    let native_proc = proc.join(native.to_string());
+    let helper_proc = proc.join(pid.to_string());
+    let package_bin = root.join("package/bin");
+    let helper = package_bin.join("codex-code-mode-host");
+    let Ok(relative) = helper.strip_prefix("/") else {
+        return false;
+    };
+    let helper_exe = helper_proc.join("exe");
+    let mut argv = helper.as_os_str().as_bytes().to_vec();
+    argv.extend_from_slice(b"\0--listen\0grpc+stdio://\0");
+    if fs::read_link(native_proc.join("exe")).ok().as_deref() != Some(&package_bin.join("codex"))
+        || fs::read_link(&helper_exe).ok().as_deref() != Some(&helper)
+        || fs::read(helper_proc.join("cmdline")).ok().as_deref() != Some(argv.as_slice())
+    {
+        return false;
+    }
+    // The package is bind-mounted read-only in the worker's mount namespace.
+    // Compare against that mount; the host-side mountpoint can be empty.
+    let identity = |path| fs::metadata(path).ok().map(|m| (m.dev(), m.ino()));
+    let mounted = identity(native_proc.join("root").join(relative));
+    mounted.is_some()
+        && mounted == identity(helper_exe)
+        && fs::read_dir(helper_proc.join("task")).is_ok_and(|mut tasks| {
+            tasks.all(|task| {
+                task.and_then(|entry| fs::read(entry.path().join("children")))
+                    .is_ok_and(|children| children.is_empty())
+            })
+        })
 }
 
 impl Unit {
@@ -152,54 +266,26 @@ impl Unit {
         if !chain.contains(&holder) {
             return Err("refresh_holder_unit_binding".into());
         }
-        // The idle stdio MCP worker is runtime infrastructure. Bind exactly that
-        // peer through native SO_PEERCRED, kernel ancestry, birth time and argv.
-        // All other descendants, including detached commands, remain work.
-        let worker_namespace = mcp_worker["pid"].as_u64().ok_or("refresh_mcp_peer")?;
-        let worker_start = mcp_worker["start"].as_str().ok_or("refresh_mcp_peer")?;
-        let workers: Vec<_> = processes
-            .iter()
-            .filter(|(_, p)| {
-                u64::from(p.1) == worker_namespace && p.0 == native && p.2 == worker_start
-            })
-            .map(|(pid, _)| *pid)
-            .collect();
-        if workers.len() != 1
-            || spec.argv.len() != 1
-            || spec.executable != std::path::Path::new("/usr/bin/python3")
-        {
-            return Err("refresh_mcp_peer".into());
+        let worker = idle_mcp_worker(
+            Path::new("/proc"),
+            &processes,
+            &chain,
+            native,
+            mcp_worker,
+            spec,
+        )?;
+        if let Some(pid) = worker {
+            chain.insert(pid);
         }
-        let worker = workers[0];
-        let socket = spec.endpoint.with_file_name("inbox.sock");
-        let mut expected = Vec::new();
-        for argument in [
-            spec.executable.as_os_str().as_bytes(),
-            spec.argv[0].as_bytes(),
-            b"mcp",
-            socket.as_os_str().as_bytes(),
-        ] {
-            expected.extend_from_slice(argument);
-            expected.push(0);
-        }
-        if fs::read(format!("/proc/{worker}/cmdline")).ok().as_deref() != Some(expected.as_slice())
-            || fs::canonicalize(format!("/proc/{worker}/exe"))
-                .map_err(|_| Error::from("refresh_mcp_peer"))?
-                != fs::canonicalize(&spec.executable)
-                    .map_err(|_| Error::from("refresh_mcp_peer"))?
-        {
-            return Err("refresh_mcp_peer".into());
-        }
-        chain.insert(worker);
-        if chain != pids {
-            return Err("refresh_native_descendants_busy".into());
-        }
-        Ok(
-            json!({"control_group":group,"main_pid":main,"main_start":processes[&main].2,
+        let helper = check_descendants(Path::new("/proc"), &processes, &chain, native, spec)?;
+        let mut proof = json!({"control_group":group,"main_pid":main,"main_start":processes[&main].2,
             "holder_pid":holder,"holder_start":processes[&holder].2,"native_pid":native,
             "native_start":processes[&native].2,"members":pids,
-            "mcp_worker":{"pid":worker,"start":processes[&worker].2}}),
-        )
+            "mcp_worker":worker.map(|pid| json!({"pid":pid,"start":processes[&pid].2}))});
+        if let Some(pid) = helper {
+            proof["codex_code_mode_host"] = json!({"pid":pid,"start":processes[&pid].2});
+        }
+        Ok(proof)
     }
 
     pub(crate) fn refresh_stop(&self, proof: &Value) -> Result<bool> {
@@ -232,5 +318,184 @@ impl Unit {
             return Err("refresh_unit_stop".into());
         }
         Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        os::unix::fs::symlink,
+        path::PathBuf,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    struct Fixture(PathBuf);
+
+    impl Fixture {
+        fn new() -> Self {
+            let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+            let path = std::env::temp_dir().join(format!(
+                "crew-refresh-processes-{}-{}",
+                std::process::id(),
+                nonce.as_nanos()
+            ));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).ok();
+        }
+    }
+
+    #[test]
+    fn claude_park_binds_live_mcp_or_proves_it_absent() {
+        let fixture = Fixture::new();
+        let proc = &fixture.0;
+        let script = proc.join("crew_native.py");
+        let endpoint = proc.join("control/input.sock");
+        let mut spec: LaunchSpec = serde_json::from_value(json!({
+            "recipient":"fixture","native_id":"fixture","generation":"g1","provider":"claude",
+            "model":"claude-mythos-5-2","mode":"bypassPermissions","cwd":"/tmp",
+            "endpoint":endpoint,"record_root":proc.join("records"),
+            "executable":"/usr/bin/python3","argv":[script],"environment":{},"unit":"crew-agent-fixture"
+        })).unwrap();
+        let mut chain = BTreeSet::from([1, 2, 3]);
+        let mut processes = BTreeMap::from([
+            (1, (0, 1, "1".into())),
+            (2, (1, 2, "2".into())),
+            (3, (2, 3, "3".into())),
+        ]);
+        let peer = json!({"pid":4,"start":"4"});
+        let check = |processes: &_, chain: &_, peer: &_, spec: &_| {
+            idle_mcp_worker(proc, processes, chain, 3, peer, spec)
+        };
+        // Quota/refusal may leave no MCP process. Stale peer evidence is not
+        // needed to prove that there is nothing outside the owned chain.
+        assert_eq!(
+            check(&processes, &chain, &Value::Null, &spec).unwrap(),
+            None
+        );
+        assert_eq!(check(&processes, &chain, &peer, &spec).unwrap(), None);
+        spec.provider = "codex".into();
+        assert!(check(&processes, &chain, &Value::Null, &spec).is_err());
+        spec.provider = "claude".into();
+        processes.insert(4, (3, 4, "4".into()));
+        fs::create_dir(proc.join("4")).unwrap();
+        symlink("/usr/bin/python3", proc.join("4/exe")).unwrap();
+        fs::write(
+            proc.join("4/cmdline"),
+            format!(
+                "/usr/bin/python3\0{}\0mcp\0{}\0",
+                script.display(),
+                endpoint.with_file_name("inbox.sock").display()
+            ),
+        )
+        .unwrap();
+        assert!(check(&processes, &chain, &Value::Null, &spec).is_err());
+        assert!(check(&processes, &chain, &json!({"pid":4,"start":"stale"}), &spec).is_err());
+        assert_eq!(check(&processes, &chain, &peer, &spec).unwrap(), Some(4));
+        chain.insert(4);
+        assert_eq!(
+            check_descendants(proc, &processes, &chain, 3, &spec).unwrap(),
+            None
+        );
+        // A command child is never exempted by the peer proof.
+        processes.insert(5, (4, 5, "5".into()));
+        assert_eq!(
+            check_descendants(proc, &processes, &chain, 3, &spec)
+                .unwrap_err()
+                .reason,
+            "refresh_native_descendants_busy"
+        );
+        chain.remove(&4);
+        fs::write(proc.join("4/cmdline"), b"/usr/bin/python3\0other\0").unwrap();
+        assert!(check(&processes, &chain, &peer, &spec).is_err());
+    }
+
+    #[test]
+    fn only_one_direct_idle_codex_helper_may_remain() {
+        let fixture = Fixture::new();
+        let proc = &fixture.0;
+        let root = fixture.0.join("seat");
+        let package = root.join("package/bin");
+        let helper = package.join("codex-code-mode-host");
+        let mounted_helper = proc.join("3/root").join(helper.strip_prefix("/").unwrap());
+        fs::create_dir_all(mounted_helper.parent().unwrap()).unwrap();
+        fs::create_dir_all(&package).unwrap();
+        fs::create_dir_all(proc.join("5/task/5")).unwrap();
+        let children = proc.join("5/task/5/children");
+        fs::write(&children, b"").unwrap();
+        fs::write(&helper, b"owned fixture").unwrap();
+        fs::hard_link(&helper, &mounted_helper).unwrap();
+        symlink(package.join("codex"), proc.join("3/exe")).unwrap();
+        symlink(&helper, proc.join("5/exe")).unwrap();
+
+        let argv = format!("{}\0--listen\0grpc+stdio://\0", helper.display());
+        let cmdline = proc.join("5/cmdline");
+        fs::write(&cmdline, &argv).unwrap();
+        let mut spec: LaunchSpec = serde_json::from_value(json!({
+            "recipient":"fixture","native_id":"fixture","generation":"g1","provider":"codex",
+            "model":"gpt-6.2-sol","mode":"never/danger-full-access","cwd":"/tmp",
+            "endpoint":root.join("control/input.sock"),"record_root":root.join("records"),
+            "executable":"/usr/bin/python3","argv":[],"environment":{},"unit":"crew-agent-fixture"
+        }))
+        .unwrap();
+        let chain = BTreeSet::from([1, 2, 3, 4]);
+        let mut processes = BTreeMap::from([
+            (1, (0, 1, "1".into())),
+            (2, (1, 2, "2".into())),
+            (3, (2, 3, "3".into())),
+            (4, (3, 4, "4".into())),
+        ]);
+        assert_eq!(
+            check_descendants(proc, &processes, &chain, 3, &spec).unwrap(),
+            None
+        );
+        processes.insert(5, (3, 5, "5".into()));
+        let busy = |processes: &_, spec: &_| {
+            assert_eq!(
+                check_descendants(proc, processes, &chain, 3, spec)
+                    .unwrap_err()
+                    .reason,
+                "refresh_native_descendants_busy"
+            );
+        };
+        assert_eq!(
+            check_descendants(proc, &processes, &chain, 3, &spec).unwrap(),
+            Some(5)
+        );
+        processes.insert(6, (5, 6, "6".into()));
+        busy(&processes, &spec);
+        processes.get_mut(&6).unwrap().0 = 3;
+        busy(&processes, &spec);
+        processes.remove(&6);
+        fs::write(&children, b"7 ").unwrap();
+        busy(&processes, &spec);
+        fs::write(&children, b"").unwrap();
+
+        processes.get_mut(&5).unwrap().0 = 2;
+        busy(&processes, &spec);
+        processes.get_mut(&5).unwrap().0 = 3;
+        spec.provider = "claude".into();
+        busy(&processes, &spec);
+        spec.provider = "codex".into();
+
+        fs::write(&cmdline, format!("{argv}extra\0")).unwrap();
+        busy(&processes, &spec);
+        fs::write(&cmdline, &argv).unwrap();
+        fs::remove_file(proc.join("5/exe")).unwrap();
+        let wrong_exe = package.join("other");
+        fs::hard_link(&helper, &wrong_exe).unwrap();
+        symlink(wrong_exe, proc.join("5/exe")).unwrap();
+        busy(&processes, &spec);
+        fs::remove_file(proc.join("5/exe")).unwrap();
+        symlink(&helper, proc.join("5/exe")).unwrap();
+        fs::remove_file(&mounted_helper).unwrap();
+        fs::write(&mounted_helper, b"owned fixture").unwrap();
+        busy(&processes, &spec);
     }
 }

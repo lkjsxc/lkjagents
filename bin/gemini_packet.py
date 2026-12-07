@@ -16,7 +16,24 @@ import subprocess
 PACKET_BYTES = 25_000
 QUESTION_BYTES = 6_144
 OMITTED_BYTES = 1_800
+DIFF_CHUNK_BYTES = 2_048
+QUESTION_EXCERPT_BYTES = 2_048
+DIRECT_KINDS = frozenset({"diff hunk", "new test diff", "new source item"})
+AMBIENT_KINDS = frozenset({"ambient site", "ambiguous ambient site", "ambient symbol"})
+REGULAR_BLOB = (b"100644 blob ", b"100755 blob ")
+PATH_TOKEN = re.compile(r"[\w./@+~%-]+")
+PATH_MENTION = re.compile(r"""(?P<quoted>`[^`\n]+`|"[^"\n]+"|(?<!\w)'[^'\n]+'(?!\w))|""" + PATH_TOKEN.pattern)
+QUESTION_WORD = re.compile(r"[^\W_]+")
+QUESTION_STOPWORDS = frozenset(
+    ("about actual after again all already also and any are attached base before both can case cases "
+     "change changes check could does each edits exact file first for fresh from full has have how "
+     "identify immediate into its maximum measured more most new not now one only other our out "
+     "please plus proposed rather ref review running same scope scoped second separately should "
+     "some still such than that the their them then these this those through two under use used "
+     "useful was were what when where whether which while will with without work would wrong you your").split())
+QUESTION_RANGE = re.compile(r"(?::\s*|,?\s+lines?\s+)(\d+)(?:\s*[-–]\s*(\d+))?(?![\w-])", re.I)
 SOURCE_GLOBS = ("*.lkj", "*.rs", "*.py", "*.ts", "*.tsx", "*.js", "*.jsx")
+SYMBOL_GLOBS = (*SOURCE_GLOBS, "*.java")
 RUST = re.compile(r"^\s*(?:(?:pub(?:\([^)]*\))?|async|const|unsafe|extern|default)\s+)*fn\s+(\w+)")
 PYTHON = re.compile(r"^\s*(?:async\s+)?def\s+(\w+)\s*\(")
 JS = re.compile(
@@ -32,6 +49,12 @@ RUST_ITEM = re.compile(r"^\s*(?:(?:pub(?:\([^)]*\))?|unsafe|async|default)\s+)*"
                        r"((?:impl|trait|struct|enum|union|type|const|static|mod|use)\b|macro_rules!)\s*(\w+)?")
 JS_ITEM = re.compile(r"^\s*(?:(?:export|default|declare|abstract|async)\s+)*"
                      r"(class|interface|type|enum|const|let|var|import)\b\s*(\w+)?")
+JAVA_TYPE = re.compile(r"^\s*(?:(?:public|protected|private|static|abstract|final|sealed|non-sealed)\s+)*"
+                       r"(class|interface|record|enum)\s+([\w$]+)")
+JAVA_METHOD = re.compile(r"^\s*(?:(?:public|protected|private|static|synchronized|abstract|final|native|default)\s+)*"
+                         r"(?!return\b|throw\b|new\b)(?:<[^>]+>\s+)?[\w.$]+(?:<[^;{}=]*>)?"
+                         r"(?:\s*\[\s*\])*\s+([\w$]+)\s*\(")
+TYPE_KINDS = {"class", "interface", "record", "struct", "enum", "trait", "type", "union"}
 HUNK = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 # Replace literals/comments with spaces while keeping source line numbers and columns.
 LEXICAL = re.compile(r'''/\*.*?\*/|//[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`''', re.S)
@@ -75,6 +98,34 @@ def source_text(raw):
     return raw.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\\r").replace("\0", "\\0")
 
 
+def source_lines(raw):
+    return source_text(raw).removesuffix("\n").split("\n") if raw else []
+
+
+def declaration_name(path, line):
+    suffix = PurePosixPath(path).suffix
+    if suffix == ".py":
+        match = PYTHON.match(line) or re.match(r"^\s*class\s+(\w+)", line)
+        return match[1] if match else None
+    if suffix == ".java":
+        match = JAVA_TYPE.match(line)
+        if match:
+            return match[2]
+        match = JAVA_METHOD.match(line)
+        return match[1] if match else None
+    if suffix in {".rs", ".lkj"}:
+        match = RUST.match(line)
+        if match:
+            return match[1]
+        match = RUST_ITEM.match(line)
+    else:
+        match = JS.match(line)
+        if match:
+            return next(name for name in match.groups() if name)
+        match = JS_ITEM.match(line)
+    return match[2] if match and match[1] in TYPE_KINDS else None
+
+
 @dataclass(frozen=True)
 class Function:
     name: str
@@ -87,9 +138,7 @@ class Function:
 
 class Source:
     def __init__(self, path, raw):
-        self.lines = source_text(raw).split("\n")
-        if self.lines[-1] == "":
-            self.lines.pop()
+        self.lines = source_lines(raw)
         python = path.endswith(".py")
         pattern = PYTHON if python else RUST if path.endswith((".rs", ".lkj")) else JS
         lexical = PY_LEXICAL if python else RUST_LEXICAL if pattern is RUST else LEXICAL
@@ -97,6 +146,7 @@ class Source:
         self.functions = []
         self.exports = []
         self.python_items = None
+        self.python_symbols = {}
         self.rust = pattern is RUST
         if python:
             try:
@@ -113,6 +163,11 @@ class Source:
                               node.end_lineno, decl=node.lineno) for node in ast.walk(tree)
                      if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))),
                     key=lambda fn: fn.start)
+                self.python_symbols = {fn.decl: fn for fn in self.functions}
+                self.python_symbols.update(
+                    (node.lineno, Function(node.name, min([node.lineno] + [d.lineno for d in node.decorator_list]),
+                                           node.end_lineno))
+                    for node in ast.walk(tree) if isinstance(node, ast.ClassDef))
                 return
         for i, line in enumerate(self.code):
             match = pattern.match(line)
@@ -320,6 +375,19 @@ class Source:
     def enclosing(self, line):
         return next((fn for fn in reversed(self.functions) if fn.start <= line <= fn.end), None)
 
+    def symbol_at(self, path, line):
+        name = declaration_name(path, self.code[line - 1])
+        if not name:
+            return None
+        if path.endswith(".py"):
+            return self.python_symbols.get(line) or next((fn for fn in self.functions if fn.start == line), None)
+        fn = next((fn for fn in self.functions if (fn.decl or fn.start) == line and fn.name == name), None)
+        if fn:
+            return fn
+        statement = self.rust and re.match(r"\s*(?:pub(?:\([^)]*\))?\s+)?type\b", self.code[line - 1])
+        end, _ = self.braced_span(line - 1, rust=self.rust, statement=statement)
+        return Function(name, line, end)
+
     def calls(self, fn):
         return set(CALL.findall("\n".join(self.code[fn.start - 1:fn.end]))) - NON_CALLS - {fn.name}
 
@@ -344,17 +412,17 @@ class Repo:
             self.sources[key] = Source(path, self.git("show", ref + ":" + path))
         return self.sources[key]
 
-    def grep(self, ref, names):
+    def grep(self, ref, names, globs=SOURCE_GLOBS):
         # Batch names to bound the argument size; one hit may match several names.
         names = sorted(names)
         for i in range(0, len(names), 128):
             pattern = "|".join(names[i:i + 128])
             raw = self.git("grep", "-n", "-z", "-I", "-E", "-w", "-e", pattern, ref, "--",
-                           *SOURCE_GLOBS, missing_ok=True)
-            for match in re.finditer(rb"([^\0]+)\0(\d+)\0[^\n]*\n", raw):
+                           *globs, missing_ok=True)
+            for match in re.finditer(rb"([^\0]+)\0(\d+)\0([^\n]*)\n", raw):
                 path = os.fsdecode(match[1].split(b":", 1)[1])
                 if not operational(path):
-                    yield path, int(match[2])
+                    yield path, int(match[2]), source_text(match[3])
 
 
 @dataclass(frozen=True)
@@ -366,12 +434,66 @@ class Piece:
     label: str = ""
     span: tuple = ()
     primary: bool = False
+    question_order: tuple = ()
+
+    def omission_key(self):
+        kind = "question " + self.kind if self.question_order else self.kind
+        return kind, self.path, self.label
+
+
+@dataclass(frozen=True)
+class Packet:
+    text: str
+    question_omissions: tuple[str, ...]
 
 
 def hunks(diff):
     starts = list(re.finditer(r"^@@ -\d+[^\n]*\n", diff, flags=re.M))
     for i, match in enumerate(starts):
         yield diff[match.start():starts[i + 1].start() if i + 1 < len(starts) else len(diff)]
+
+
+def hunk_parts(hunk):
+    """Partition a large textual hunk into line-complete, coordinate-correct fragments.
+
+    No parser is needed, including for Lean, scripts and prose. A single long
+    line (and its no-newline marker) stays atomic, as do recognized new source items.
+    """
+    if byte_len(hunk) <= DIFF_CHUNK_BYTES:
+        yield hunk
+        return
+    header, _, body = hunk.partition("\n")
+    match = re.fullmatch(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)", header)
+    old_start, old_count, new_start, new_count = (int(n or 1) for n in match.groups()[:4])
+    old = old_start + (old_count == 0)
+    new = new_start + (new_count == 0)
+    groups = []
+    for line in body.rstrip("\n").split("\n"):
+        if line.startswith("\\") and groups:
+            groups[-1] += line + "\n"
+        else:
+            groups.append(line + "\n")
+
+    def fragment(lines, old, new, old_n, new_n):
+        return (f"@@ -{old - (old_n == 0)},{old_n} +{new - (new_n == 0)},{new_n} @@"
+                + match[5] + "\n" + "".join(lines))
+
+    lines = []
+    size = old_n = new_n = 0
+    for group in groups:
+        n = byte_len(group)
+        if lines and size + n > DIFF_CHUNK_BYTES:
+            yield fragment(lines, old, new, old_n, new_n)
+            old += old_n
+            new += new_n
+            lines = []
+            size = old_n = new_n = 0
+        lines.append(group)
+        size += n
+        old_n += group.startswith((" ", "-"))
+        new_n += group.startswith((" ", "+"))
+    if lines:
+        yield fragment(lines, old, new, old_n, new_n)
 
 
 def changed_spans(hunk, before, after):
@@ -421,8 +543,8 @@ def fenced(code, language="text"):
     return f"{fence}{language}\n{code.rstrip(chr(10))}\n{fence}\n"
 
 
-def excerpt(source, start, end):
-    return "\n".join(f"{n}: {source.lines[n - 1]}" for n in range(start, end + 1))
+def excerpt(lines, start, end):
+    return "\n".join(f"{n}: {lines[n - 1]}" for n in range(start, end + 1))
 
 
 def pin_material(repo, ref, files):
@@ -435,7 +557,7 @@ def pin_material(repo, ref, files):
             raise ValueError(f"invalid or excluded --file path: {path_label(path)}")
         try:
             entry = repo.git("--literal-pathspecs", "ls-tree", "-z", ref, "--", path)
-            if not entry.startswith((b"100644 blob ", b"100755 blob ")):
+            if not entry.startswith(REGULAR_BLOB):
                 raise ValueError("not a regular tracked file")
             raw = repo.git("show", ref + ":" + path)
             if b"\0" in raw:
@@ -452,16 +574,213 @@ def pin_material(repo, ref, files):
             raise ValueError(f"--file {path_label(path)} range {start}-{end} is outside 1-{len(source.lines)}")
         label = f"{start}-{end}"
         pins.append(Piece((-1, i), path, f"\n### Pinned REF {path_label(path)}:{label}\n\n"
-                          + fenced(excerpt(source, start, end)), "pin", label))
+                          + fenced(excerpt(source.lines, start, end)), "pin", label))
     return pins
 
 
-def material(repo, base, ref):
+def question_references(repo, ref, question):
+    paths = set()
+    basenames = {}
+    for entry in repo.git("ls-tree", "-rz", ref).split(b"\0"):
+        if entry.startswith(REGULAR_BLOB):
+            path = os.fsdecode(entry.split(b"\t", 1)[1])
+            paths.add(path)
+            name = path.rsplit("/", 1)[-1]
+            basenames[name] = None if name in basenames else path
+
+    def resolve(name):
+        if "/" not in name:
+            return basenames.get(name)
+        path = name.removeprefix("./")
+        return path if path in paths else None
+
+    named, ranges = {}, {}
+    prose = list(question)
+
+    def add(match, path, lines):
+        if not path or operational(path):
+            return
+        prose[match.start():match.end()] = " " * len(match[0])
+        if lines:
+            start, end = int(lines[1]), int(lines[2] or lines[1])
+            ranges.setdefault((path, start, end), match.start())
+        else:
+            named.setdefault(path, match.start())
+
+    for match in PATH_MENTION.finditer(question):
+        lines = QUESTION_RANGE.match(question, match.end())
+        if match["quoted"]:
+            quoted = match["quoted"][1:-1]
+            suffix = re.search(r":\d+(?:\s*[-–]\s*\d+)?$", quoted)
+            if suffix and (path := resolve(quoted[:suffix.start()])):
+                add(match, path, QUESTION_RANGE.fullmatch(suffix[0]))
+                continue
+            exact = resolve(quoted)
+            candidates = (exact,) if exact or quoted in basenames else (
+                resolve(token) or resolve(token.rstrip(".")) for token in PATH_TOKEN.findall(quoted))
+        else:
+            token = match[0]
+            candidates = (resolve(token) or resolve(token.rstrip(".")),)
+        for path in candidates:
+            add(match, path, lines)
+    return named, ranges, "".join(prose)
+
+
+def question_symbols(repo, base, ref, prose, changed_paths, named_paths):
+    # Ordinary prose words may identify a declaration *within the review*,
+    # but are not a request to search the entire repository for that name.
+    # Quoted/qualified/call identifiers are deliberate; compound identifiers
+    # are plausible ambient leads, not mandatory question evidence.
+    words = {}
+    quoted_identifiers = {
+        match.start() + 1 for match in PATH_MENTION.finditer(prose)
+        if match["quoted"] and re.fullmatch(r"[A-Za-z_]\w*", match["quoted"][1:-1])
+    }
+    for match in re.finditer(r"\b[A-Za-z_]\w*\b", prose):
+        name = match[0]
+        explicit = (match.start() in quoted_identifiers
+                    or prose[:match.start()].endswith(("`", "::"))
+                    or prose[match.end():].startswith(("(", "::")))
+        compound = "_" in name.strip("_") or re.search(r"[a-z0-9][A-Z]", name) is not None
+        if explicit or (len(name) > 2 and name.casefold() not in QUESTION_STOPWORDS):
+            previous = words.get(name)
+            if previous is None or (explicit and not previous[1]):
+                words[name] = (match.start(), explicit, compound)
+
+    matches = defaultdict(set)
+
+    def collect(revision, from_base, names, globs, exclude=()):
+        for path, line, source_line in repo.grep(revision, names, globs):
+            if path in exclude:
+                continue
+            name = declaration_name(path, source_line)
+            if name in names and (symbol := repo.source(revision, path).symbol_at(path, line)) and symbol.name == name:
+                matches[name].add((path, from_base, symbol))
+
+    suffixes = tuple(glob[1:] for glob in SYMBOL_GLOBS)
+    for revision, from_base in ((ref, False), (base, True)):
+        paths = changed_paths if from_base else changed_paths | named_paths
+        scoped = sorted(path for path in paths if path.endswith(suffixes))
+        # Bound both name and path arguments, and do not interpret Git paths
+        # as globs. Deleted paths are searched at BASE as before.
+        for i in range(0, len(scoped), 128):
+            collect(revision, from_base, words, [":(literal)" + path for path in scoped[i:i + 128]])
+        if not from_base:
+            ambient_names = {name for name, (_, explicit, compound) in words.items() if explicit or compound}
+            collect(revision, False, ambient_names, SYMBOL_GLOBS, paths)
+
+    at_base, at_ref = defaultdict(list), defaultdict(list)
+    for name, candidates in matches.items():
+        # A named file or a file changed in this review can disambiguate a
+        # bare symbol. Keep overloads together when found in the same file.
+        paths = {path for path, _, _ in candidates}
+        preferred = paths & named_paths
+        if not preferred:
+            candidates_in_scope = paths & changed_paths or paths
+            preferred = candidates_in_scope if len(candidates_in_scope) == 1 else set()
+        for path, from_base, symbol in sorted(candidates, key=lambda item: (item[0], item[1], item[2].start, item[2].end)):
+            if path in preferred:
+                (at_base if from_base else at_ref)[path].append((symbol, *words[name]))
+    return at_base, at_ref
+
+
+def question_excerpt(path, lines, terms):
+    title = f"\n### Question REF {path_label(path)}"
+    if not lines:
+        text = title + "\n\nEmpty file at REF.\n"
+        return (text, "") if byte_len(text) <= QUESTION_EXCERPT_BYTES else None
+
+    def render(start, end):
+        return f"{title}:{start}-{end}\n\n" + fenced(excerpt(lines, start, end))
+
+    # Anchor on the first fitting line with the most distinct question terms.
+    anchor, best_score = 0, -1
+    for number, line in enumerate(lines, 1):
+        score = len(terms.intersection(QUESTION_WORD.findall(line.casefold())))
+        if score <= best_score:
+            continue
+        candidate = render(number, number)
+        if byte_len(candidate) <= QUESTION_EXCERPT_BYTES:
+            anchor, best_score, text = number, score, candidate
+    if not anchor:
+        return None
+
+    # Fill the remaining space with adjacent lines, keeping the match centered
+    # when both sides fit.
+    start = end = anchor
+    while True:
+        neighbors = [(start - 1, end), (start, end + 1)]
+        if anchor - start > end - anchor:
+            neighbors.reverse()
+        for first, last in neighbors:
+            if first < 1 or last > len(lines):
+                continue
+            candidate = render(first, last)
+            if byte_len(candidate) <= QUESTION_EXCERPT_BYTES:
+                start, end, text = first, last, candidate
+                break
+        else:
+            return text, f"{start}-{end}"
+
+
+def question_material(repo, ref, paths, question, ranges, omitted):
+    for (path, start, end), order in ranges.items():
+        label = f"{start}-{end}"
+        raw = repo.git("show", ref + ":" + path)
+        try:
+            lines = raw.decode("utf-8")
+            if "\0" in lines:
+                raise ValueError("binary file")
+        except ValueError:
+            omitted[("question range", path, label + ", not UTF-8 text")] += 1
+            continue
+        lines = source_lines(raw)
+        if not 1 <= start <= end <= len(lines):
+            omitted[("question range", path, label + ", outside REF file")] += 1
+            continue
+        yield Piece((-1,), path, f"\n### Question REF {path_label(path)}:{label}\n\n"
+                    + fenced(excerpt(lines, start, end)), "range", label, (start, end),
+                    question_order=(0, order))
+
+    terms = {word for word in QUESTION_WORD.findall(question.casefold()) if len(word) > 2} - QUESTION_STOPWORDS
+    for path, order in paths.items():
+        raw = repo.git("show", ref + ":" + path)
+        try:
+            raw.decode("utf-8")
+            if b"\0" in raw:
+                raise ValueError("binary file")
+        except ValueError:
+            omitted[("question excerpt", path, "not UTF-8 text")] += 1
+            continue
+        result = question_excerpt(path, source_lines(raw), terms)
+        if result is None:
+            omitted[("question excerpt", path, "exceeds per-file byte cap")] += 1
+            continue
+        text, label = result
+        yield Piece((-1,), path, text, "excerpt", label, question_order=(2, order))
+
+
+def material(repo, base, ref, changed_paths, named_paths, base_symbols, ref_symbols):
     pieces = []
     omitted = Counter()
     changed = defaultdict(set)
-    raw = repo.git("diff", "--name-only", "--no-renames", "-z", base, ref, "--")
-    changed_paths = list(map(os.fsdecode, filter(None, raw.split(b"\0"))))
+    shown_symbols = set()
+
+    def question_order(path, old_lines, new_lines):
+        old = [entry for entry in base_symbols.get(path, ())
+               if any(entry[0].start <= line <= entry[0].end for line in old_lines)]
+        new = [entry for entry in ref_symbols.get(path, ())
+               if any(entry[0].start <= line <= entry[0].end for line in new_lines)]
+        matches = old + new
+        shown_symbols.update((path, symbol.name) for symbol, *_ in matches)
+        names = {symbol.name for symbol, *_ in matches}
+        strong = [order for _, order, explicit, compound in matches if explicit or compound]
+        if strong:
+            return (1, min(strong)), names
+        # Weak terms can label actual diff lines, not make a large hunk an
+        # indivisible question pin or move it ahead of other changed files.
+        return ((2, named_paths[path]), names) if path in named_paths else ((), names)
+
     for path in changed_paths:
         if operational(path):
             omitted[("excluded operational path", path, "")] += 1
@@ -470,7 +789,8 @@ def material(repo, base, ref):
                                     "--no-ext-diff", "--no-textconv", "--unified=1", base, ref, "--", path))
         file_hunks = list(hunks(diff))
         if not file_hunks:
-            omitted[("binary/metadata-only change", path, "")] += 1
+            kind = "binary/metadata-only change"
+            omitted[("question " + kind if path in named_paths else kind, path, "")] += 1
             continue
         is_source = any(path.endswith(glob[1:]) for glob in SOURCE_GLOBS)
         added = "\n--- /dev/null\n" in diff
@@ -487,11 +807,15 @@ def material(repo, base, ref):
             # diff and duplicating it in lower-priority full-body candidates.
             changed[path].update(after.functions)
             for item in after.new_items():
+                order, names = question_order(path, (), range(item.start, item.end + 1))
                 label = f"{item.name} {item.start}-{item.end}"
+                if names:
+                    label += " — " + ", ".join(sorted(names))
                 pieces.append(Piece((0, rank, False, path, item.start), path,
                                     f"\n### New REF item {path_label(path)}:{item.start}-{item.end} ({item.name})\n\n"
                                     + fenced("\n".join(after.lines[item.start - 1:item.end])),
-                                    "new source item", label, (item.start, item.end), item.exported))
+                                    "new source item", label, (item.start, item.end), item.exported,
+                                    question_order=order))
             continue
         old_exports, new_exports = set(), set()
         for i, hunk in enumerate(file_hunks):
@@ -500,17 +824,33 @@ def material(repo, base, ref):
             old_exports.update(old_items)
             new_exports.update(new_items)
             names = {fn.name for fn in old_fns | new_fns}
+            old_lines, new_lines = [], []
+            if path in base_symbols or path in ref_symbols:
+                old_line, new_line = map(int, HUNK.match(hunk).groups())
+                for line in hunk.split("\n")[1:]:
+                    if line.startswith("-"):
+                        old_lines.append(old_line)
+                    if line.startswith("+"):
+                        new_lines.append(new_line)
+                    old_line += line.startswith((" ", "-"))
+                    new_line += line.startswith((" ", "+"))
+            order, named_symbols = question_order(path, old_lines, new_lines)
+            names.update(named_symbols)
             context = " — " + ", ".join(sorted(names)) if names else ""
             kind = "new test diff" if new_test else "diff hunk"
             title = "New test diff" if new_test else "Diff"
             # Test drivers precede their fixture inputs within the new-test tier.
             fixture = bool(set(PurePosixPath(path).parts) & {"fixtures", "fixture"})
-            new_start = int(HUNK.match(hunk)[2])
-            new_count = sum(line.startswith((" ", "+")) for line in hunk.split("\n")[1:])
-            pieces.append(Piece((tier, rank, fixture, path, i), path,
-                                f"\n### {title} {path_label(path)}{context}\n\n" + fenced(hunk, "diff"),
-                                kind, hunk.split("\n", 1)[0].split(" @@")[0] + " @@",
-                                (new_start, new_start + new_count - 1)))
+            parts = (hunk,) if order else hunk_parts(hunk)
+            for j, part in enumerate(parts):
+                new_start = int(HUNK.match(part)[2])
+                new_count = sum(line.startswith((" ", "+")) for line in part.split("\n")[1:])
+                label = part.split("\n", 1)[0].split(" @@")[0] + " @@"
+                if named_symbols:
+                    label += " " + ", ".join(sorted(named_symbols))
+                pieces.append(Piece((tier, rank, fixture, path, i, j), path,
+                                    f"\n### {title} {path_label(path)}{context}\n\n" + fenced(part, "diff"),
+                                    kind, label, (new_start, new_start + new_count - 1), question_order=order))
         if after and not new_test and rank < 5:
             for fn in sorted(changed[path], key=lambda item: item.start):
                 label = f"{fn.name} {fn.start}-{fn.end}"
@@ -539,7 +879,7 @@ def material(repo, base, ref):
 
     hits = {}
     definitions = defaultdict(set)
-    for path, line in repo.grep(ref, origins.keys() | callees.keys()):
+    for path, line, _ in repo.grep(ref, origins.keys() | callees.keys()):
         source = repo.source(ref, path)
         code = source.code[line - 1]
         fn = source.enclosing(line)
@@ -617,17 +957,41 @@ def material(repo, base, ref):
             roles.append("caller of " + ", ".join(sorted({name for _, name in calls})))
         if owners:
             roles.append("callee of " + ", ".join(sorted({name for _, name in owners})))
-        symbols = {(origin, "caller") for origin in calls} | {(origin, "callee") for origin in owners}
-        order = min(seen[symbol] for symbol in symbols)
-        seen.update(symbols)
-        snippet = excerpt(source, start, end)
+        site_symbols = {(origin, "caller") for origin in calls} | {(origin, "callee") for origin in owners}
+        order = min(seen[symbol] for symbol in site_symbols)
+        seen.update(site_symbols)
+        snippet = excerpt(source.lines, start, end)
         pieces.append(Piece((5, tier, distance, order, not bool(calls), path, line), path,
                             f"\n### REF {path_label(path)}:{line} ({'; '.join(roles)})\n\n" + fenced(snippet),
                             "ambient site"))
-    return sorted(pieces, key=lambda piece: piece.rank), omitted, set(changed_paths)
+    for path, matches in ref_symbols.items():
+        for symbol, order, explicit, compound in matches:
+            if (explicit or compound) and (path, symbol.name) not in shown_symbols:
+                source = repo.source(ref, path)
+                span = symbol.start, symbol.end
+                label = f"{symbol.name} {symbol.start}-{symbol.end}"
+                # Only deliberate symbol references are named evidence.
+                # Inferred compound-name matches supplement selected changes.
+                rank = (-1,) if explicit else (5, priority(path), 2, order, True, path, symbol.start)
+                pieces.append(Piece(rank, path,
+                                    f"\n### Question REF {path_label(path)}:{symbol.start}-{symbol.end} ({symbol.name})\n\n"
+                                    + fenced(excerpt(source.lines, *span)),
+                                    "symbol" if explicit else "ambient symbol", label, span,
+                                    question_order=(1, order) if explicit else ()))
+    return sorted(pieces, key=lambda piece: piece.rank), omitted
 
 
-def omission_section(omitted, changed_paths):
+def omission_row(kind, path, label, count):
+    return (f"{kind}: {path_label(path)}" + (f" ({label})" if label else "")
+            + (f" ×{count}" if count > 1 else ""))
+
+
+def question_omissions(omitted):
+    return tuple(omission_row(*key, count) for key, count in sorted(omitted.items())
+                 if key[0].startswith("question "))
+
+
+def omission_section(omitted, changed_paths, limit=OMITTED_BYTES):
     if not omitted:
         return ""
     counts = Counter()
@@ -635,36 +999,75 @@ def omission_section(omitted, changed_paths):
         counts[kind] += count
     header = ("\n## Omitted\n\nExcluded or over-budget evidence: "
               + "; ".join(f"{kind}: {count}" for kind, count in sorted(counts.items())) + ".\n")
-    # Concrete function/range identities before the many ambient hits.
-    rows = [f"- {kind}: {path_label(path)}" + (f" ({label})" if label else "")
-            + (f" ×{count}" if count > 1 else "") + "\n"
-            for (kind, path, label), count in sorted(omitted.items(), key=lambda item: (
-                item[0][0] in {"ambient site", "ambiguous ambient site"},
-                item[0][0] != "new source item", item[0][1] not in changed_paths, priority(item[0][1]),
-                "fixtures" in PurePosixPath(item[0][1]).parts, item[0]))]
-    body = header
-    for i, row in enumerate(rows):
-        tail = f"- {len(rows) - i} further omission row(s) not listed (omission inventory capped).\n"
-        if byte_len(body + row) > OMITTED_BYTES - byte_len(tail):
+    mandatory = [f"- {row}\n" for row in question_omissions(omitted)]
+    optional = []
+    named = {path for kind, path, _ in omitted if kind.startswith("question ")}
+    for (kind, path, label), count in sorted(omitted.items(), key=lambda item: (
+            item[0][0] in AMBIENT_KINDS, item[0][0] not in DIRECT_KINDS,
+            item[0][0] != "new source item", priority(item[0][1]),
+            "fixtures" in PurePosixPath(item[0][1]).parts, item[0])):
+        if kind.startswith("question "):
+            continue
+        row = f"- {omission_row(kind, path, label, count)}\n"
+        if path in changed_paths and kind not in AMBIENT_KINDS and path not in named:
+            mandatory.append(row)
+            named.add(path)
+        else:
+            optional.append(row)
+    # Keep every named omission and at least one row per changed file with
+    # missing evidence, even above the optional inventory cap.
+    body = header + "".join(mandatory)
+    for i, row in enumerate(optional):
+        tail = f"- {len(optional) - i} further omission row(s) not listed (omission inventory capped).\n"
+        if byte_len(body + row) > limit - (byte_len(tail) if i + 1 < len(optional) else 0):
             return body + tail
         body += row
     return body
 
 
+def selection_order(pieces):
+    # Preserve public-entry preference within a new file. After the explicit
+    # pins and named material, balance other direct changes by bytes per path
+    # so a tiny file with several declarations can compete with one large hunk.
+    ordered = sorted(enumerate(pieces), key=lambda pair: (
+        pair[1].rank[0], 0 if pair[1].primary else 1 if pair[1].kind == "new source item" else 2,
+        pair[0]))
+    pins, named, direct, other = [], [], [], []
+    seen = Counter()
+    for index, piece in ordered:
+        if piece.kind == "pin":
+            pins.append((index, piece))
+        elif piece.question_order:
+            named.append((index, piece))
+        elif piece.kind in DIRECT_KINDS:
+            previous = seen[piece.path]
+            direct.append((0 if not previous else 1 + previous // DIFF_CHUNK_BYTES, index, piece))
+            seen[piece.path] += min(byte_len(piece.text), DIFF_CHUNK_BYTES)
+        else:
+            other.append((index, piece))
+    # Stable sort retains the original source/test/prose priority within a round.
+    return (pins + sorted(named, key=lambda pair: pair[1].question_order)
+            + [(index, piece) for _, index, piece in sorted(direct, key=lambda entry: entry[0])]
+            + other)
+
+
 def bounded(header, pieces, omitted, changed_paths):
     pending = omitted.copy()
-    pending.update((piece.kind, piece.path, piece.label) for piece in pieces)
+    pending.update(piece.omission_key() for piece in pieces)
     selected = []
     used = byte_len(header)
     covered = defaultdict(set)
-    # New public entry points and their complete helpers share the first tier
-    # with changed hunks, but claim room before those hunks: otherwise a large
-    # earlier file can still starve a later entry point or its dependencies.
-    # Presentation retains the original (file/line) order within the tier.
-    for index, piece in sorted(enumerate(pieces), key=lambda pair: (
-            pair[1].rank[0], 0 if pair[1].primary else 1 if pair[1].kind == "new source item" else 2,
-            pair[0])):
-        key = (piece.kind, piece.path, piece.label)
+    direct_shortfall = False
+    # Present named evidence first. Within the remaining evidence, keep file
+    # and line order even when different paths took turns claiming space.
+    for order, (index, piece) in enumerate(selection_order(pieces)):
+        # If any individually budgetable direct piece was left out, unrelated
+        # lexical hits are less useful than the remaining changed evidence. An
+        # indivisible line/item larger than the entire budget is not a reason
+        # to discard useful context for the evidence that did fit.
+        if piece.kind in AMBIENT_KINDS and direct_shortfall:
+            continue
+        key = piece.omission_key()
         pending[key] -= 1
         if not pending[key]:
             del pending[key]
@@ -673,12 +1076,13 @@ def bounded(header, pieces, omitted, changed_paths):
                 line in covered[piece.path] for line in range(piece.span[0], piece.span[1] + 1)):
             # Do not spend the budget twice on a complete REF body already
             # present in the selected diff. Still name it and its full span.
-            text = piece.text.split("\n\n", 1)[0] + "\n\nFull REF body is present in selected diff hunks.\n"
+            text = piece.text.split("\n\n", 1)[0] + "\n\nFull REF body is present in selected evidence.\n"
         size = byte_len(text)
-        if used + size + byte_len(omission_section(pending, changed_paths)) <= PACKET_BYTES:
-            selected.append((index, text))
+        if used + size + byte_len(omission_section(pending, changed_paths, limit=0)) <= PACKET_BYTES:
+            first = piece.kind == "pin" or bool(piece.question_order)
+            selected.append((not first, order if first else index, text))
             used += size
-            if piece.kind == "diff hunk" and piece.span:
+            if piece.kind in {"diff hunk", "range", "symbol"} and piece.span:
                 covered[piece.path].update(range(piece.span[0], piece.span[1] + 1))
         elif text != piece.text:
             continue  # The full body is already available in the packet.
@@ -686,9 +1090,15 @@ def bounded(header, pieces, omitted, changed_paths):
             raise ValueError(f"--file ranges exceed the {PACKET_BYTES}-byte packet budget; choose smaller ranges")
         else:
             pending[key] += 1
-    packet = header + "".join(text for _, text in sorted(selected)) + omission_section(pending, changed_paths)
-    assert byte_len(packet) <= PACKET_BYTES
-    return packet
+            if piece.kind in DIRECT_KINDS and byte_len(header) + size <= PACKET_BYTES:
+                direct_shortfall = True
+    inventory = omission_section(pending, changed_paths, limit=min(OMITTED_BYTES, PACKET_BYTES - used))
+    cuts = question_omissions(pending)
+    if used + byte_len(inventory) > PACKET_BYTES:
+        details = "\n" + "\n".join(cuts) if cuts else ""
+        raise ValueError(f"required omission inventory exceeds the {PACKET_BYTES}-byte packet budget; "
+                         "name fewer sections or review a narrower commit range" + details)
+    return Packet(header + "".join(text for _, _, text in sorted(selected)) + inventory, cuts)
 
 
 def build_packet(ref, base, question_path, files=()):
@@ -704,14 +1114,25 @@ def build_packet(ref, base, question_path, files=()):
     ref = repo.commit(ref)
     base = repo.commit(base if base is not None else ref + "^")
     pins = pin_material(repo, ref, files)
-    pieces, omitted, changed_paths = material(repo, base, ref)
+    raw = repo.git("diff", "--name-only", "--no-renames", "-z", base, ref, "--")
+    changed_paths = list(map(os.fsdecode, filter(None, raw.split(b"\0"))))
+    named_paths, ranges, prose = question_references(repo, ref, question)
+    base_symbols, ref_symbols = question_symbols(repo, base, ref, prose, set(changed_paths),
+                                                set(named_paths) | {path for path, _, _ in ranges})
+    pieces, omitted = material(repo, base, ref, changed_paths, named_paths, base_symbols, ref_symbols)
+    pinned_paths = {pin.path for pin in pins}
+    unchanged = {path: order for path, order in named_paths.items()
+                 if path not in changed_paths and path not in pinned_paths}
+    excerpts = list(question_material(repo, ref, unchanged, question, ranges, omitted))
     # Describe new-source selection only when the packet has such candidates;
     # keep the framing budget for existing-file-only reviews unchanged.
     first_tier = "source/changed-test hunks"
     if any(piece.kind == "new source item" for piece in pieces):
         first_tier = "new source items (public entries take priority) and source/changed-test hunks"
+    question_tier = "question-named changes and REF sections; " if named_paths or ranges or base_symbols or ref_symbols else ""
     header = (f"# Gemini advisory packet\n\nBASE {base}\nREF {ref}\n\n## Question\n\n{question.rstrip(chr(10))}\n"
-              + f"\n## Evidence\n\nPinned REF ranges (if requested); {first_tier}; complete recognized modified REF functions; new test diffs; changed explicit export declarations; prose/generated hunks; then ambient sites. "
+              + f"\n## Evidence\n\nPinned REF ranges (if requested); {question_tier}{first_tier}; complete recognized modified REF functions; new test diffs; changed explicit export declarations; prose/generated hunks; then inferred symbols and ambient sites. "
               "Functions and exports are lexical/AST candidates, not a resolved symbol or call graph. "
+              "Direct changes claim space across files before supplementary evidence; large unnamed text hunks are partitioned into line-complete fragments. "
               "Over-budget pieces are omitted whole, not truncated.\n")
-    return bounded(header, pins + pieces, omitted, changed_paths)
+    return bounded(header, pins + excerpts + pieces, omitted, set(changed_paths))

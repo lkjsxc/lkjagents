@@ -181,7 +181,9 @@ class ReplyBrowserTests(unittest.TestCase):
     def run_case(self, **settings):
         config = {"state": "complete", "recovering": False, "missingId": False,
                   "wrongPrompt": False, "changeSavedId": False, "resumeBeforeClick": False,
-                  "preexisting": False, "preexistingState": "complete", "message": self.message, **settings}
+                  "preexisting": False, "preexistingState": "complete", "message": self.message,
+                  "hydrate": False, "keepChanging": False, "changeUser": False,
+                  "batchDuringRecheck": False, "vanishBatch": False, "notice": None, **settings}
         fixture = r"""<main>
 <div id="old" data-talvt-turn-state="complete">
  <div data-message-author-role="user" data-message-id="user-original"><div data-user-message-bubble>Original prompt.</div></div>
@@ -191,6 +193,7 @@ class ReplyBrowserTests(unittest.TestCase):
 </main>
 <script>
 const config=CONFIG;
+if(config.notice) {const notice=document.createElement('div'); notice.textContent=config.notice; document.querySelector('form').before(notice);}
 document.querySelector('#old').setAttribute('data-talvt-turn-state',config.state);
 if(config.recovering) document.querySelector('#old').insertAdjacentHTML('beforeend','<div role="status">Connection interrupted. Waiting for the complete answer.</div>');
 if(config.state==='in_progress') document.querySelector('form').insertAdjacentHTML('beforeend','<button type="button" data-testid="stop-button">Stop</button>');
@@ -224,9 +227,22 @@ document.querySelector('form').addEventListener('submit',e=>{
         return self.evaluate(f"""
 const run={js};
 const config={json.dumps(config)};
-let navigations=0;
+let navigations=0, firstChecks=0;
 await page.route({json.dumps(self.url)},route=>{{navigations++;return route.fulfill({{contentType:'text/html',body:{json.dumps(fixture)}}});}});
 page.waitForTimeout=async ms=>{{
+ if(ms===6000 && navigations===1) {{
+   firstChecks++;
+   if(config.hydrate && (firstChecks===1 || config.keepChanging)) await page.evaluate(i=>{{
+     document.querySelector('#old').dataset.talvtTurnState='complete';
+     document.querySelector('[data-testid=stop-button]')?.remove();
+     document.querySelector('[data-response-body=answer-original]').textContent='Hydrated answer '+i;
+   }},firstChecks);
+   if(config.changeUser && firstChecks===1) await page.locator('[data-message-id=user-original]').evaluate(e=>e.dataset.messageId='another-user');
+   if(config.batchDuringRecheck && firstChecks===2) await page.evaluate(text=>{{
+     sessionStorage.posted=text;renderPosted();
+   }},config.message);
+   if(config.vanishBatch && firstChecks===1) await page.locator('[data-message-id=user-mail]').evaluate(e=>e.closest('[data-talvt-turn-state]').remove());
+ }}
  if(ms===2500 && config.resumeBeforeClick) await page.locator('#old').evaluate(e=>e.dataset.talvtTurnState='in_progress');
  if(ms===6000 && navigations>1 && config.changeSavedId) await page.locator('[data-message-id="user-mail"]').evaluate(e=>e.dataset.messageId='changed-user');
 }};
@@ -235,6 +251,16 @@ const sends=await page.evaluate(()=>Number(sessionStorage.sends||0));
 return {{result,sends,navigations}};
 """)
 
+    def test_pro_notice_refuses_send_and_retains_scope(self):
+        text = "GPT-6 Pro usage limit reached. Your limit resets at 9:00 PM."
+        result = self.run_case(notice=text)
+        self.assertEqual(result["sends"], 0, result)
+        self.assertFalse(result["result"]["sent"], result)
+        self.assertIn("notice", result["result"]["why"])
+        notice = chatgpt.notice_metadata(result["result"])["provider_notices"][0]
+        self.assertEqual((notice["kind"], notice["reset"]),
+                         ("pro_usage_limit", "Your limit resets at 9:00 PM."))
+
     def test_done_thread_posts_exact_multiline_mail_once_with_saved_id(self):
         result = self.run_case()
         self.assertTrue(result["result"]["ok"], result)
@@ -242,6 +268,34 @@ return {{result,sends,navigations}};
         self.assertEqual(result["result"]["user_message_id"], "user-mail")
         self.assertEqual(result["sends"], 1)
         self.assertEqual(result["navigations"], 2)
+
+    def test_stopped_turn_hydration_gets_two_stable_completion_readings_before_reply(self):
+        # The scheduler's status reader already tolerates this load transition.
+        # The writer reopens the same conversation and sees it again.
+        for state in ("complete", "in_progress"):
+            with self.subTest(state=state):
+                result = self.run_case(state=state, hydrate=True)
+                self.assertTrue(result["result"]["ok"], result)
+                self.assertEqual(result["sends"], 1, result)
+                self.assertEqual(result["result"]["user_message_id"], "user-mail")
+
+    def test_hydration_recheck_does_not_chase_changes_or_switch_user_turns(self):
+        for config in ({"hydrate": True, "keepChanging": True},
+                       {"hydrate": True, "changeUser": True}):
+            with self.subTest(config=config):
+                result = self.run_case(**config)
+                self.assertEqual(result["sends"], 0, result)
+                self.assertIs(result["result"]["sent"], False)
+                self.assertFalse(result["result"]["ok"], result)
+
+    def test_hydration_recheck_preserves_single_read_batch_evidence(self):
+        for config in ({"hydrate": True, "batchDuringRecheck": True},
+                       {"preexisting": True, "vanishBatch": True}):
+            with self.subTest(config=config):
+                result = self.run_case(**config)
+                self.assertEqual(result["sends"], 0, result)
+                self.assertEqual(result["result"]["sent"], "unknown", result)
+                self.assertFalse(result["result"]["ok"], result)
 
     def test_active_unknown_and_recovering_thread_never_clicks(self):
         for config in ({"state": "in_progress"}, {"state": "unknown"}, {"recovering": True}):

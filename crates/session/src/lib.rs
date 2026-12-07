@@ -693,6 +693,15 @@ pub fn holder(mut spec: LaunchSpec) -> Result<()> {
         .map_err(|_| "native_start")?;
     let mut stdout = NativeReader::new(child.stdout.take().ok_or("native_stdout")?)?;
     let effective = stdout.next(Duration::from_secs(30))?;
+    if effective["outcome"] == "startup_refused" {
+        return Err(match effective["reason"].as_str() {
+            Some("native_runtime_changed") => "native_runtime_changed",
+            Some("native_runtime_missing") => "native_runtime_missing",
+            Some("native_runtime_unreadable") => "native_runtime_unreadable",
+            Some("native_version") => "native_version",
+            _ => "native_startup_refused",
+        });
+    }
     if codex_auth_refusal(&spec.provider, &effective) {
         return Err(CODEX_AUTH_EXPIRED);
     }

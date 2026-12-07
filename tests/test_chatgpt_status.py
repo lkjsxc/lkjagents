@@ -114,6 +114,59 @@ const page = {
         self.assertIn("exact submitted user turn", result["why"])
 
 
+@unittest.skipUnless(os.environ.get("CREW_TEST_CHROME") and os.environ.get("CREW_TEST_MCP_MODULES"),
+                     "set CREW_TEST_CHROME and CREW_TEST_MCP_MODULES")
+class StopBrowserTests(unittest.TestCase):
+    evaluate = extension.XhighBrowserTests.evaluate
+
+    def test_stop_requires_same_completed_turn_after_reload(self):
+        project_url = FIXTURE["defaults"]["url"]
+        standalone_url = "https://chatgpt.com/c/" + project_url.rsplit("/", 1)[-1]
+        for url, scenario, expected in (
+            (standalone_url, "stopped", (True, True, 2)),
+            (project_url, "stopped", (True, True, 2)),
+            (project_url, "already complete", (True, False, 1)),
+            (project_url, "disabled", (False, False, 1)),
+            (project_url, "transient completion", (False, True, 2)),
+            (project_url, "different turn", (False, True, 2)),
+        ):
+            with self.subTest(url=url, scenario=scenario):
+                stop = chatgpt.STOP_JS.replace("%READ%", chatgpt.READ_JS).replace(
+                    "__PARAMS__", json.dumps({"url": url}))
+                result = self.evaluate(f"""
+const url = {json.dumps(url)};
+const scenario = {json.dumps(scenario)};
+let loads = 0;
+await page.route(url, async route => {{
+  loads++;
+  const complete = scenario === 'already complete' ||
+    (loads > 1 && scenario !== 'transient completion');
+  const user = loads > 1 && scenario === 'different turn' ? 'fixture-next' : 'fixture-user';
+  const control = complete ? '' : '<button type="button" data-testid="stop-button" aria-label="Stop generating"' +
+    (scenario === 'disabled' ? ' disabled' : '') + '>Stop</button>';
+  await route.fulfill({{contentType: 'text/html', body: `
+    <main><div data-talvt-turn-state="${{complete ? 'complete' : 'in_progress'}}">
+      <div data-user-message-bubble data-message-id="${{user}}">Fixture prompt</div>
+      <div data-response-body="fixture-answer">Fixture reply</div>
+    </div></main>
+    <form data-chatgpt-composer>
+      <div class="ProseMirror" contenteditable="true"></div>${{control}}
+    </form>
+    <script>
+      document.querySelector('button')?.addEventListener('click', e => {{
+        document.querySelector('[data-talvt-turn-state]').dataset.talvtTurnState = 'complete';
+        e.currentTarget.remove();
+      }});
+    </script>`}});
+}});
+const adapterPage = {{goto: page.goto.bind(page), evaluate: page.evaluate.bind(page),
+  waitForTimeout: async () => {{}}}};
+const result = JSON.parse(await ({stop})(adapterPage));
+return {{...result, loads}};
+""")
+                self.assertEqual((result["ok"], result.get("clicked", True), result["loads"]), expected)
+
+
 class LoadBackoffTests(unittest.TestCase):
     def test_provider_notice_defers_other_modes_and_transports_before_browser_io(self):
         broker = """
@@ -307,7 +360,11 @@ class WatcherRegressionTests(unittest.TestCase):
     def test_close_running_turn_before_its_inflight_read_completes(self):
         def complete_after_close(args, **kwargs):
             self.assertEqual(args[0], 'status')
-            self.assertEqual(self.core.run('close', 'chatgpt:fixture')['outcome'], 'closed')
+            close = self.core.run('close', 'chatgpt:fixture', ok=False)
+            self.assertEqual(close.returncode, 2)
+            result = json.loads(close.stdout)
+            self.assertEqual(result['outcome'], 'still_running')
+            self.assertEqual(result['url'], self.url)
             return {**self.completed(), 'url': self.url, 'answer_path': 'fixture-answer.md'}
 
         self.browser.side_effect = complete_after_close
@@ -325,7 +382,7 @@ class WatcherRegressionTests(unittest.TestCase):
         self.assert_quiet()
 
     def test_close_idle_stream_skips_browser_and_continuation(self):
-        for state in ('stopped', 'unknown', 'done'):
+        for state in ('stopped', 'done'):
             with self.subTest(state=state):
                 self.seed(state=state, last_check='stopped', last_check_complete=True)
                 self.core.run('close', 'chatgpt:fixture')

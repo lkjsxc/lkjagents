@@ -13,6 +13,8 @@ use std::{
     },
     path::PathBuf,
     process::Command as Process,
+    thread,
+    time::{Duration, Instant},
 };
 
 type Result<T> = std::result::Result<T, String>;
@@ -33,6 +35,9 @@ pub struct SpawnArgs {
     model: Option<String>,
     #[arg(long)]
     effort: Option<String>,
+    /// Keep the previous Codex context and tool-output limits for this new seat.
+    #[arg(long)]
+    full_context: bool,
     #[arg(long, default_value = ".")]
     cwd: PathBuf,
     #[arg(long)]
@@ -84,6 +89,9 @@ pub enum Command {
     Done {
         #[arg(long)]
         from: Option<String>,
+        /// Conversation identity from the ChatGPT prompt.
+        #[arg(long)]
+        conversation: Option<String>,
         #[arg(long)]
         id: Option<String>,
         /// Finish even with unread mail from the parent.
@@ -148,6 +156,9 @@ pub enum Command {
         /// Launch a detached job in place of sending timer mail.
         #[arg(long, requires_all = ["cwd", "argv"], conflicts_with_all = ["recipient", "text", "notify_lead"])]
         job: bool,
+        /// Conversation identity for a recurring ChatGPT job.
+        #[arg(long, requires = "job")]
+        conversation: Option<String>,
         /// Working directory for the detached job.
         #[arg(long, requires = "job")]
         cwd: Option<PathBuf>,
@@ -156,6 +167,11 @@ pub enum Command {
     },
     Queue {
         stream: String,
+        #[arg(long)]
+        from: Option<String>,
+        /// Conversation identity from the ChatGPT prompt.
+        #[arg(long)]
+        conversation: Option<String>,
         #[command(subcommand)]
         command: QueueCommand,
     },
@@ -181,6 +197,9 @@ pub enum Command {
     Meta {
         #[arg(long)]
         from: Option<String>,
+        /// Conversation identity from the ChatGPT prompt.
+        #[arg(long)]
+        conversation: Option<String>,
         #[arg(long, hide = true)]
         key: Option<String>,
         #[arg(num_args=0..)]
@@ -273,6 +292,13 @@ pub fn whoami() -> String {
     }
     "unknown".into()
 }
+pub(crate) fn conversation_binding(from: &str, supplied: Option<String>) -> Option<String> {
+    if from.starts_with("chatgpt:") {
+        supplied.or_else(|| std::env::var("CREW_CHATGPT_CONVERSATION").ok())
+    } else {
+        None
+    }
+}
 pub fn input(words: Vec<String>) -> Result<String> {
     let value = if words == ["-"] {
         let mut value = String::new();
@@ -307,6 +333,28 @@ pub(crate) fn request(body: Value, id: Option<String>) -> Result<Value> {
     // transaction and projections before answering this tick.
     let _ = crew_core::daemon::request(&state, &json!({"op":"tick"}));
     crew_store::commands::read(&state, &id).map_err(|e| e.reason)
+}
+
+fn close(name: String) -> Result<Value> {
+    let mut result = request(json!({"op":"close","name":name}), None)?;
+    if result["outcome"] != "stopping" {
+        return Ok(result);
+    }
+    let request_id = result["request_id"]
+        .as_str()
+        .ok_or("close_request")?
+        .to_owned();
+    let state = state()?;
+    let deadline = Instant::now() + Duration::from_secs(250);
+    while Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(250));
+        result = crew_store::commands::read(&state, &request_id).map_err(|error| error.reason)?;
+        if result["outcome"] != "stopping" {
+            return Ok(result);
+        }
+    }
+    result["outcome"] = json!("still_running");
+    Ok(result)
 }
 pub(crate) fn checkout_observation(
     owner: &str,
@@ -679,6 +727,9 @@ fn spawn(args: SpawnArgs) -> Result<Value> {
     if kind == "codex" && !["high", "xhigh"].contains(&effort.unwrap_or("")) {
         return Err("effort_floor".into());
     }
+    if args.full_context && kind != "codex" {
+        return Err("full_context_requires_codex".into());
+    }
     let name = &args.name;
     if name.is_empty()
         || name.len() > 32
@@ -746,11 +797,17 @@ fn spawn(args: SpawnArgs) -> Result<Value> {
         None
     };
     let root = adapter_root()?;
-    if let Some(observed) = &usage {
-        crew_core::preflight_claude_spawn(&state, name, &observed["sample_sha256"])
-            .map_err(|error| error.reason)?;
-    }
     let id = format!("spawn:{}", nonce()?);
+    if let Some(observed) = &usage {
+        let result = request(
+            json!({"op":"claude_spawn_preflight","name":name,"parent":parent,
+            "spawn_request":id,"claude_sample_sha256":observed["sample_sha256"]}),
+            Some(format!("preflight:{id}")),
+        )?;
+        if result["outcome"] != "claude_spawn_ready" {
+            return Ok(result);
+        }
+    }
     let preparation = json!({"cwd":cwd,"project":args.project,"state":state});
     let output = Process::new("/usr/bin/python3")
         .arg("-I")
@@ -804,6 +861,7 @@ fn spawn(args: SpawnArgs) -> Result<Value> {
         json!({"op":"spawn","name":name,"kind":kind,"model":model,"effort":effort,
         "cwd":cwd,"parent":parent,"brief":path,"task":task,"project":args.project,"adapter_root":root,
         "report_dir":report_dir,
+        "codex_bounded_context":kind == "codex" && !args.full_context,
         "claude_api":claude_api,"claude_sample_sha256":usage.as_ref().map(|value| &value["sample_sha256"])}),
         Some(id),
     )?;
@@ -813,30 +871,30 @@ fn spawn(args: SpawnArgs) -> Result<Value> {
     Ok(result)
 }
 fn storage(command: StorageCommand) -> Result<Value> {
+    use crew_core::storage::{
+        HEAVY_LAUNCH_FLOOR, WARNING_FLOOR, available_bytes, heavy_launch_held,
+    };
+
     if let StorageCommand::Lease { command } = command {
         return host_lease::run(command);
     }
-    let pool =
-        std::env::var("CREW_STORAGE_POOL").unwrap_or_else(|_| ".".into());
-    if !std::path::Path::new(&pool).is_absolute() {
-        return Err("storage_pool".into());
-    }
-    let path = std::ffi::CString::new(pool).map_err(|_| "storage_pool")?;
-    let mut data = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-    // statvfs initializes the whole buffer on success.
-    if unsafe { libc::statvfs(path.as_ptr(), data.as_mut_ptr()) } != 0 {
-        return Err("storage_stat".into());
-    }
-    let data = unsafe { data.assume_init() };
-    let available = data.f_bavail.saturating_mul(data.f_frsize);
+    let pool = match std::env::var_os("CREW_STORAGE_POOL") {
+        Some(path) => PathBuf::from(path),
+        None => std::env::current_dir().map_err(|_| "storage_pool")?,
+    };
+    let available = available_bytes(&pool).map_err(|error| error.reason)?;
+    let held = heavy_launch_held(available);
     if matches!(command, StorageCommand::Status) {
         return Ok(
-            json!({"available_bytes":available,"alert":available<250_000_000_000u64,
-            "held":available<150_000_000_000u64,"hold_below":150_000_000_000u64}),
+            json!({"available_bytes":available,"alert":available<WARNING_FLOOR,
+            "held":held,"hold_below":HEAVY_LAUNCH_FLOOR}),
         );
     }
-    if available < 150_000_000_000u64 {
-        eprintln!("crew: new heavy work held below 150 GB free");
+    if held {
+        eprintln!(
+            "crew: new heavy work held below {} GiB free",
+            HEAVY_LAUNCH_FLOOR / crew_core::storage::GIB
+        );
         std::process::exit(75);
     }
     let args = match command {
@@ -931,6 +989,7 @@ fn value(command: Command) -> Result<Value> {
         }
         Command::Done {
             from,
+            conversation,
             id,
             force,
             summary,
@@ -944,6 +1003,9 @@ fn value(command: Command) -> Result<Value> {
             };
             let mut body = json!({"op":"done","from":from,"summary":summary,
                 "parent":std::env::var("CREW_PARENT").unwrap_or_else(|_|"lead".into())});
+            if let Some(conversation) = conversation_binding(&from, conversation) {
+                body["sender_conversation"] = json!(conversation);
+            }
             if force {
                 body["force"] = json!(true);
             }
@@ -990,7 +1052,7 @@ fn value(command: Command) -> Result<Value> {
                 Some(format!("handoff:{id}")),
             )
         }
-        Command::Close { name } => request(json!({"op":"close","name":name}), None),
+        Command::Close { name } => close(name),
         Command::Spawn(args) => spawn(args),
         Command::At {
             delay: amount,
@@ -1023,6 +1085,7 @@ fn value(command: Command) -> Result<Value> {
             from,
             notify_lead,
             job,
+            conversation,
             cwd,
             argv,
         } => {
@@ -1046,8 +1109,10 @@ fn value(command: Command) -> Result<Value> {
                     .canonicalize()
                     .map_err(|_| "job_worktree")?;
                 let worktree = cwd.to_str().ok_or("job_worktree")?;
+                let from = from.unwrap_or_else(whoami);
+                let conversation = conversation_binding(&from, conversation);
                 return request(
-                    json!({"op":"timer","id":id,"from":from.unwrap_or_else(whoami),
+                    json!({"op":"timer","id":id,"from":from,"conversation":conversation,
                         "due_at":due(seconds)?,"interval_seconds":seconds,
                         "job":{"worktree":worktree,"argv":argv}}),
                     None,
@@ -1062,23 +1127,30 @@ fn value(command: Command) -> Result<Value> {
                 notify_lead,
             )
         }
-        Command::Queue { stream, command } => {
+        Command::Queue {
+            stream,
+            from,
+            conversation,
+            command,
+        } => {
             let stream = stream
                 .strip_prefix("chatgpt:")
                 .unwrap_or(&stream)
                 .to_owned();
+            let caller = from.unwrap_or_else(whoami);
+            let conversation = conversation_binding(&caller, conversation);
             match command {
                 QueueCommand::Add { text } => request(
                     json!({"op":"queue_add","stream":stream,"text":input(text)?.trim()}),
                     None,
                 ),
                 QueueCommand::Next => request(
-                    json!({"op":"queue_next","stream":stream,"caller":whoami()}),
+                    json!({"op":"queue_next","stream":stream,"caller":caller,"sender_conversation":conversation}),
                     None,
                 ),
                 QueueCommand::Done { id, summary } => request(
                     json!({"op":"queue_done","stream":stream,"ticket":id,
-                    "summary":input(summary)?,"caller":whoami()}),
+                    "summary":input(summary)?,"caller":caller,"sender_conversation":conversation}),
                     None,
                 ),
                 QueueCommand::List => Ok(json!({"outcome":"queue","stream":stream,
@@ -1163,7 +1235,12 @@ fn value(command: Command) -> Result<Value> {
             }
             limits()
         }
-        Command::Meta { from, key, text } => {
+        Command::Meta {
+            from,
+            conversation,
+            key,
+            text,
+        } => {
             let text = input(text)?;
             if text.trim().is_empty() {
                 let path = state()?.join("meta.md");
@@ -1176,10 +1253,12 @@ fn value(command: Command) -> Result<Value> {
                     json!({"outcome":"meta","text":contents.lines().rev().take(40).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n")}),
                 );
             }
-            request(
-                json!({"op":"meta","from":from.unwrap_or_else(whoami),"key":key,"text":text}),
-                None,
-            )
+            let from = from.unwrap_or_else(whoami);
+            let mut body = json!({"op":"meta","from":from,"key":key,"text":text});
+            if let Some(conversation) = conversation_binding(&from, conversation) {
+                body["sender_conversation"] = json!(conversation);
+            }
+            request(body, None)
         }
         Command::Whoami => Ok(json!({"outcome":"whoami","name":whoami()})),
         Command::Model {
@@ -1274,7 +1353,11 @@ pub fn run(command: Command) -> i32 {
                     _ => println!("{value}"),
                 }
             }
-            if value["outcome"] == "refused" { 2 } else { 0 }
+            if matches!(value["outcome"].as_str(), Some("refused" | "still_running")) {
+                2
+            } else {
+                0
+            }
         }
         Err(reason) => {
             eprintln!("{}", json!({"outcome":"refused","reason":reason}));

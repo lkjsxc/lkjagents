@@ -5,6 +5,59 @@ use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
+fn usage_counts(
+    counters: &Value,
+    required: &[&str],
+    optional: &[&str],
+) -> Option<serde_json::Map<String, Value>> {
+    let mut usage = serde_json::Map::new();
+    for key in required {
+        let count = counters[*key].as_i64().filter(|count| *count >= 0)?;
+        usage.insert((*key).into(), count.into());
+    }
+    for key in optional {
+        if let Some(value) = counters.get(*key) {
+            let count = value.as_i64().filter(|count| *count >= 0)?;
+            usage.insert((*key).into(), count.into());
+        }
+    }
+    Some(usage)
+}
+
+fn native_fuel_usage(spec: &LaunchSpec, turn: &str, counters: &Value) -> Option<String> {
+    // The holder lease binds native_id + generation to this immutable spec.
+    // Keep that identity in measured evidence as well as the native-turn row.
+    match spec.provider.as_str() {
+        "codex" => {
+            let usage = usage_counts(
+                counters,
+                &["input_tokens", "output_tokens", "total_tokens"],
+                &["cached_input_tokens", "reasoning_output_tokens"],
+            )?;
+            Some(
+                json!({"type":"token_usage_record","payload":{
+                    "session_id":spec.native_id,"generation":spec.generation,"turn_id":turn,
+                    "turn_token_usage":usage
+                }})
+                .to_string(),
+            )
+        }
+        "claude" if !spec.claude_api() => {
+            let usage = usage_counts(
+                counters,
+                &["input_tokens", "output_tokens"],
+                &["cache_read_input_tokens", "cache_creation_input_tokens"],
+            )?;
+            Some(
+                json!({"type":"result","session_id":spec.native_id,"generation":spec.generation,
+                "turn_id":turn,"usage":usage})
+                .to_string(),
+            )
+        }
+        _ => None,
+    }
+}
+
 impl Core {
     pub(crate) fn health(&mut self) -> Result<BTreeSet<String>> {
         let mut busy = BTreeSet::new();
@@ -154,10 +207,12 @@ impl Core {
                 let tx = self.receipt.database_mut().transaction()?;
                 if let Some(turn) = observed_turn {
                     let id = format!("native-turn:{}", hash(&format!("{native}\0{turn}")));
+                    let usage = native_fuel_usage(&spec, turn, &event["usage"]);
                     tx.execute(
-                        "INSERT INTO fuel_invocations(id,at_ms,recipient,provider,cause,observed,session_id,turn_id)
-                         VALUES(?,?,?,?,'native',1,?,?) ON CONFLICT(id) DO NOTHING",
-                        params![id,ms,spec.recipient,if spec.claude_api() {"claude-api"} else {&spec.provider},native,turn],
+                        "INSERT INTO fuel_invocations(id,at_ms,recipient,provider,cause,observed,session_id,turn_id,usage)
+                         VALUES(?,?,?,?,'native',1,?,?,?) ON CONFLICT(id) DO UPDATE SET usage=excluded.usage
+                         WHERE fuel_invocations.usage IS NULL AND excluded.usage IS NOT NULL",
+                        params![id,ms,spec.recipient,if spec.claude_api() {"claude-api"} else {&spec.provider},native,turn,usage],
                     )?;
                 }
                 if let Some((boundary, turn, usage)) = api_usage {
@@ -179,36 +234,54 @@ impl Core {
             if !deliver || api_only && !spec.claude_api() {
                 continue;
             }
-            let calls = self.session_call(&native, json!({"op":"pending_calls"}))?;
-            if calls["outcome"] != "calls" {
-                self.alarm("receipt_alarm", &native, "native_calls_unknown")?;
-                continue;
+            if let Err(error) = self.service_pending_calls(&native, &spec) {
+                if matches!(
+                    error.reason.as_str(),
+                    "storage" | "clock" | "clock_regressed"
+                ) {
+                    return Err(error);
+                }
+                self.alarm("receipt_alarm", &native, &error.reason)?;
             }
-            let count = calls["calls"].as_array().map_or(0, Vec::len).min(64);
-            let (refreshing, bootstrap) = self.refresh_gate(&native)?;
-            let cutover_bootstrap = self.lead_bootstrap_mail.clone();
-            for _ in 0..count {
-                let mail: Option<String> = self.receipt.database().query_row(
-                    "SELECT m.id FROM mail m LEFT JOIN task_policy t ON t.id=m.task_id
-                     WHERE m.recipient=? AND m.delivery IN ('admitted','passive') AND m.read_at IS NULL
-                     AND NOT EXISTS(SELECT 1 FROM meta WHERE key='mail-output:'||m.id)
-                     AND (m.task_id IS NULL OR t.mail_eligible)
-                     AND (m.delivery='passive' OR ?=0 OR EXISTS(SELECT 1 FROM meta p WHERE p.key LIKE 'claude-wake:%' AND json_extract(p.value,'$.stage')='claimed' AND json_extract(p.value,'$.mail_id')=m.id AND json_extract(p.value,'$.native_id')=? AND json_extract(p.value,'$.model')=?))
-                     AND (?=0 OR EXISTS(SELECT 1 FROM wakes w WHERE w.id='wake:'||m.id AND w.native_id=?))
-                     AND (? IS NULL OR m.id=?) AND (? IS NULL OR (m.recipient='lead' AND m.id=?))
-                     ORDER BY m.delivery,m.rowid LIMIT 1",
-                    params![spec.recipient,spec.claude_subscription_governed(),native,spec.model,refreshing,native,bootstrap,bootstrap,cutover_bootstrap,cutover_bootstrap], |row| row.get(0)).optional()?;
-                if let Some(id) = mail {
-                    let caller = Caller {
-                        recipient: spec.recipient.clone(),
-                        native_id: native.clone(),
-                        endpoint: spec.endpoint.to_string_lossy().into_owned(),
-                    };
-                    self.pull(&caller, &id)?;
-                } else {
-                    let call = self.session_call(&native, json!({"op":"prepare_pull"}))?;
-                    let (provider_id, _) = super::validate_call(&call, &spec)?;
-                    self.session_call(&native, json!({"op":"empty","provider_id":provider_id}))?;
+        }
+        Ok(())
+    }
+
+    fn service_pending_calls(&mut self, native: &str, spec: &LaunchSpec) -> Result<()> {
+        let calls = self.session_call(native, json!({"op":"pending_calls"}))?;
+        let calls = calls["calls"]
+            .as_array()
+            .filter(|_| calls["outcome"] == "calls")
+            .ok_or("native_calls_unknown")?;
+        let cutover_bootstrap = self.lead_bootstrap_mail.clone();
+        for _ in calls.iter().take(64) {
+            let gate = self.refresh_gate(native)?;
+            let only = gate.pull_only();
+            let admission = only.map(|mail| gate.admission_mail(mail));
+            let mail: Option<String> = self.receipt.database().query_row(
+                "SELECT m.id FROM mail m LEFT JOIN task_policy t ON t.id=m.task_id
+                 WHERE m.recipient=? AND m.delivery IN ('admitted','passive') AND m.read_at IS NULL
+                 AND NOT EXISTS(SELECT 1 FROM meta WHERE key='mail-output:'||m.id)
+                 AND (m.task_id IS NULL OR t.mail_eligible)
+                 AND (m.delivery='passive' OR ?=0 OR EXISTS(SELECT 1 FROM meta p WHERE p.key LIKE 'claude-wake:%' AND json_extract(p.value,'$.stage')='claimed' AND json_extract(p.value,'$.mail_id')=coalesce(?,m.id) AND json_extract(p.value,'$.native_id')=? AND json_extract(p.value,'$.model')=?))
+                 AND (?=0 OR EXISTS(SELECT 1 FROM wakes w WHERE w.id='wake:'||m.id AND w.native_id=?))
+                 AND (? IS NULL OR m.id=?) AND (? IS NULL OR (m.recipient='lead' AND m.id=?))
+                 ORDER BY m.delivery,m.rowid LIMIT 1",
+                params![spec.recipient,spec.claude_subscription_governed(),admission,native,spec.model,gate.old,native,only,only,cutover_bootstrap,cutover_bootstrap], |row| row.get(0)).optional()?;
+            if let Some(id) = mail {
+                let caller = Caller {
+                    recipient: spec.recipient.clone(),
+                    native_id: native.to_owned(),
+                    endpoint: spec.endpoint.to_string_lossy().into_owned(),
+                };
+                self.pull(&caller, &id)?;
+            } else {
+                let call = self.session_call(native, json!({"op":"prepare_pull"}))?;
+                let (provider_id, _) = super::validate_call(&call, spec)?;
+                let response =
+                    self.session_call(native, json!({"op":"empty","provider_id":provider_id}))?;
+                if response["outcome"] != "effect_recorded" {
+                    return Err("provider_result_unknown".into());
                 }
             }
         }
@@ -282,6 +355,209 @@ impl Core {
             self.attach(spec)
         } else {
             self.register_session(spec, "helper")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crew_store::clock::Clock;
+    use std::{
+        fs::{self, DirBuilder},
+        io::{BufRead, BufReader, Write},
+        os::unix::{fs::DirBuilderExt, net::UnixListener},
+        thread,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    #[test]
+    fn stale_native_pull_preserves_timer_and_other_native_wake() {
+        const NOW: i64 = 1_760_000_000_000;
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let state = std::env::temp_dir().join(format!("crew-stale-pull-{nonce}"));
+        DirBuilder::new().mode(0o700).create(&state).unwrap();
+        let adapter = state.join("fixture.py");
+        fs::write(&adapter, "synthetic").unwrap();
+        let mut core = Core::open_unticked(&state, Clock::manual(NOW), None, false, false).unwrap();
+        let mut holders = Vec::new();
+        for (native, recipient, stale) in [("a", "stale", true), ("b", "healthy", false)] {
+            let records = state.join(native);
+            DirBuilder::new().mode(0o700).create(&records).unwrap();
+            let config = json!({"native_id":native,"generation":"g1","provider":"codex",
+                "model":"gpt-6.2-sol","mode":"never/danger-full-access","cwd":state,"record_root":records});
+            let spec: LaunchSpec = serde_json::from_value(json!({
+                "recipient":recipient,"native_id":native,"generation":"g1","provider":"codex",
+                "model":config["model"],"mode":config["mode"],"cwd":state,
+                "endpoint":state.join(format!("{native}.sock")),"record_root":records,
+                "executable":"/bin/false","argv":[adapter],"unit":format!("fixture-{native}"),
+                "environment":{"CREW_NATIVE_CONFIG":config.to_string(),
+                    "CREW_NATIVE_ADAPTER_SHA256":hash("synthetic")}
+            }))
+            .unwrap();
+            let listener = UnixListener::bind(&spec.endpoint).unwrap();
+            let fixture = spec.clone();
+            holders.push(thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                let mut wakes = 0;
+                while stream.read_line(&mut line).unwrap() != 0 {
+                    let request: Value = serde_json::from_str(&line).unwrap();
+                    line.clear();
+                    let body = match request["body"]["op"].as_str().unwrap() {
+                        "lease" => json!({"outcome":"leased","native_id":native,"generation":"g1",
+                            "provider":fixture.provider,"model":fixture.model,"mode":fixture.mode,
+                            "spec_sha256":fixture.fingerprint(),"input_cloexec":true}),
+                        "health" => json!({"outcome":"alive","native_id":native,"busy":stale}),
+                        "events" => json!({"outcome":"events","events":[]}),
+                        "pending_calls" if stale => json!({"outcome":"calls","calls":[
+                            {"provider_id":"call-a","turn_id":"completed"}]}),
+                        "pending_calls" => json!({"outcome":"calls","calls":[]}),
+                        "prepare_pull" if stale => json!({
+                        "outcome":"native_call","native_id":native,"provider":"codex",
+                        "provider_id":"call-a","turn_id":"completed","effective":{
+                            "native_id":native,"provider":"codex","model":fixture.model,
+                            "mode":fixture.mode,"cwd":fixture.cwd
+                        }}),
+                        "wake" if !stale => {
+                            wakes += 1;
+                            json!({"outcome":"effect_recorded"})
+                        }
+                        op => panic!("unexpected operation {native} {op}"),
+                    };
+                    writeln!(
+                        stream.get_mut(),
+                        "{}",
+                        json!({
+                            "request_id":request["request_id"],"body":body
+                        })
+                    )
+                    .unwrap();
+                }
+                wakes
+            }));
+            core.attach_resolved(spec).unwrap();
+        }
+        core.receipt.complete("a", "completed", NOW).unwrap();
+        core.admit("stale-mail", "stale", "lead", "queued", None)
+            .unwrap();
+        core.receipt
+            .wake(
+                "wake:stale-mail",
+                "stale",
+                "a",
+                state.join("a.sock").to_str().unwrap(),
+            )
+            .unwrap();
+        super::super::commands::save_timer(core.receipt.database(), "timer-fixture", &json!({
+            "id":"timer-fixture","owner":"healthy","status":"monitoring","due_at":stamp(NOW).unwrap(),
+            "next_action":"due"
+        }), true).unwrap();
+
+        let first = core.tick();
+        if first.is_ok() {
+            core.tick().unwrap();
+        }
+        let db = core.receipt.database();
+        let alarms: Vec<String> = db
+            .prepare("SELECT metadata FROM events WHERE kind='receipt_alarm'")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let attempts: i64 = db
+            .query_row(
+                "SELECT count(*) FROM attempts WHERE mail_id='stale-mail'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        drop(core);
+        let wakes: Vec<_> = holders
+            .into_iter()
+            .map(|holder| holder.join().unwrap())
+            .collect();
+        fs::remove_dir_all(state).unwrap();
+
+        let first = first.unwrap();
+        assert_eq!(first["timers"], 1);
+        assert_eq!(first["wakes"], 1);
+        assert_eq!(wakes, [0, 1]);
+        assert_eq!(attempts, 0);
+        assert_eq!(alarms.len(), 1);
+        assert_eq!(
+            serde_json::from_str::<Value>(&alarms[0]).unwrap(),
+            json!({"id":"a","reason":"turn_already_complete"})
+        );
+    }
+
+    #[test]
+    fn native_fuel_binds_generation_and_turn_without_optional_counter_invention() {
+        let mut spec: LaunchSpec = serde_json::from_value(json!({
+            "recipient":"worker","native_id":"native","generation":"g7","provider":"codex",
+            "model":"gpt-6.2-sol","mode":"never/danger-full-access","cwd":"/tmp/work",
+            "endpoint":"/tmp/socket","record_root":"/tmp/records","executable":"/bin/false",
+            "argv":[],"environment":{},"unit":"fixture"
+        }))
+        .unwrap();
+        let counters = json!({"input_tokens":10,"output_tokens":5,"total_tokens":15,
+                             "cached_input_tokens":4,"ignored":"prompt"});
+        let actual: Value =
+            serde_json::from_str(&native_fuel_usage(&spec, "turn", &counters).unwrap()).unwrap();
+        assert_eq!(
+            actual,
+            json!({"type":"token_usage_record","payload":{
+                "session_id":"native","generation":"g7","turn_id":"turn",
+                "turn_token_usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15,"cached_input_tokens":4}
+            }})
+        );
+        spec.provider = "claude".into();
+        let counters = json!({"input_tokens":10,"output_tokens":5,"cache_read_input_tokens":40,
+                             "cache_creation_input_tokens":2,"ignored":"result"});
+        let actual: Value =
+            serde_json::from_str(&native_fuel_usage(&spec, "turn", &counters).unwrap()).unwrap();
+        assert_eq!(
+            actual,
+            json!({"type":"result","session_id":"native","generation":"g7","turn_id":"turn",
+                "usage":{"input_tokens":10,"output_tokens":5,"cache_read_input_tokens":40,"cache_creation_input_tokens":2}
+            })
+        );
+        assert!(native_fuel_usage(&spec, "turn", &Value::Null).is_none());
+    }
+
+    #[test]
+    fn codex_fuel_projects_only_bounded_integer_counters() {
+        let mut usage = json!({
+            "input_tokens": 65, "cached_input_tokens": 18,
+            "output_tokens": 12, "reasoning_output_tokens": 4, "total_tokens": 77,
+        });
+        let expected = json!({
+            "input_tokens":65,"cached_input_tokens":18,"output_tokens":12,
+            "reasoning_output_tokens":4,"total_tokens":77
+        });
+        usage["extra"] = json!("Never persisted");
+        let actual = usage_counts(
+            &usage,
+            &["input_tokens", "output_tokens", "total_tokens"],
+            &["cached_input_tokens", "reasoning_output_tokens"],
+        )
+        .unwrap();
+        assert_eq!(Value::Object(actual), expected);
+        assert!(usage_counts(&Value::Null, &["input_tokens"], &[]).is_none());
+        for invalid in [
+            json!(-1),
+            json!(u64::MAX),
+            json!(true),
+            json!(1.5),
+            Value::Null,
+        ] {
+            usage["total_tokens"] = invalid;
+            assert!(usage_counts(&usage, &["total_tokens"], &[]).is_none());
         }
     }
 }

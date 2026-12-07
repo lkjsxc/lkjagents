@@ -28,7 +28,7 @@ const agentRoute = (name: string): Route => ({ page: 'agent', parts: [name, 'str
 
 export const CHOICES: Pick<LauncherApi, 'choices' | 'typed'> = {
   choices: (): Choice[] => [
-    ...[...KINDS, ...(ownerPostAvailable() ? ["post", "timeline"] : []), ...(sharedTabsAvailable() ? ["files"] : [])].map((kind) => {
+    ...[...KINDS, ...(ownerPostAvailable() ? ["timeline"] : []), ...(sharedTabsAvailable() ? ["files"] : [])].map((kind) => {
       const v = VIEWS[kind]!;
       return { kind, title: v.title, hint: v.hint, search: `${v.title} ${kind} ${v.hint}`.toLowerCase() };
     }),

@@ -14,7 +14,7 @@ export function mountMore(ctx: PageContext): void {
     h(
       "section",
       { class: "page more-page" },
-      h("nav", { class: "more-list" }, sharedTabsAvailable() ? link("files", "Files", "Reports and tmp, read-only") : null, ownerPostAvailable() ? [link("feed", "Feed", "Every message, spawn, timer and close"), link("ledger", "Ledger", "Every task in the migration ledger")] : null, link("board", "Board", "Capacity, Codex pace, storage, HOLD"), link("timers", "Timers", "Everything due, with repeats"), link("queues", "Queues", "ChatGPT stream tickets")),
+      h("nav", { class: "more-list" }, sharedTabsAvailable() ? link("files", "Files", "Reports and tmp, read-only") : null, ownerPostAvailable() ? link("ledger", "Ledger", "Every task in the migration ledger") : null, link("board", "Board", "Capacity, Codex pace, storage, HOLD"), link("timers", "Timers", "Everything due, with repeats"), link("queues", "Queues", "ChatGPT stream tickets")),
     ),
   );
 }

@@ -23,6 +23,21 @@ use std::{
 const CHATGPT_WATCH_MS: i64 = 12 * 60_000;
 const CHATGPT_MAIL_WATCH_MS: i64 = 5 * 60_000;
 
+// Build the unread prompt identity set once per tick. A correlated EXISTS here
+// scanned the entire historical mail table for each quiet stream. The row-value
+// IN preserves recipient/lifetime matching (NULL cannot select a stream in WHERE)
+// without changing admission or watcher intervals.
+const WATCH_CANDIDATES_SQL: &str = "SELECT name FROM streams s WHERE json_extract(s.row,'$.state')='unconfirmed'
+                 OR (json_extract(s.row,'$.state')='done' AND json_type(s.row,'$.launch_pending')='text')
+                 OR (json_type(s.row,'$.url')='text' AND json_extract(s.row,'$.state') NOT IN ('closed','retired') AND
+                     (json_extract(s.row,'$.state') IN ('working','unknown') OR
+                      (json_extract(s.row,'$.state')='stopped' AND json_extract(s.row,'$.mode') IS NOT 'xhigh'
+                       AND json_extract(s.row,'$.hold') IS NOT 1) OR
+                      ('chatgpt:'||s.name,COALESCE(json_extract(s.row,'$.mail_lifetime'),json_extract(s.row,'$.tracking_id'))) IN
+                        (SELECT m.recipient,json_extract(m.row,'$.stream_lifetime') FROM mail m
+                         WHERE m.read_at IS NULL AND json_extract(m.row,'$.delivery_route')='chatgpt_prompt')))
+                 ORDER BY json_extract(s.row,'$.state')='unconfirmed' DESC, name";
+
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -165,14 +180,7 @@ impl Jobs {
         let ms = core.clock.now_ms();
         let at = stamp(ms)?;
         if Instant::now() >= self.next_governors {
-            let path = std::ffi::CString::new(config.storage_pool.as_os_str().as_encoded_bytes())
-                .map_err(|_| Error::from("storage_pool"))?;
-            let mut data = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-            if unsafe { libc::statvfs(path.as_ptr(), data.as_mut_ptr()) } != 0 {
-                return Err("storage_stat".into());
-            }
-            let data = unsafe { data.assume_init() };
-            let bytes = data.f_bavail.saturating_mul(data.f_frsize);
+            let bytes = crate::storage::available_bytes(&config.storage_pool)?;
             let tx = core
                 .receipt
                 .database_mut()
@@ -233,17 +241,7 @@ impl Jobs {
             self.start(core, config, "edge", 600_000)?;
         }
         let names = {
-            let mut q = core.receipt.database().prepare(
-                "SELECT name FROM streams s WHERE json_extract(s.row,'$.state')='unconfirmed'
-                 OR (json_type(s.row,'$.url')='text' AND json_extract(s.row,'$.state') NOT IN ('closed','retired') AND
-                     (json_extract(s.row,'$.state') IN ('working','unknown') OR
-                      (json_extract(s.row,'$.state')='stopped' AND json_extract(s.row,'$.mode') IS NOT 'xhigh'
-                       AND json_extract(s.row,'$.hold') IS NOT 1) OR
-                      EXISTS(SELECT 1 FROM mail m WHERE m.recipient='chatgpt:'||s.name
-                        AND m.read_at IS NULL AND json_extract(m.row,'$.delivery_route')='chatgpt_prompt'
-                        AND json_extract(m.row,'$.stream_lifetime')=COALESCE(json_extract(s.row,'$.mail_lifetime'),json_extract(s.row,'$.tracking_id')))))
-                 ORDER BY json_extract(s.row,'$.state')='unconfirmed' DESC, name",
-            )?;
+            let mut q = core.receipt.database().prepare(WATCH_CANDIDATES_SQL)?;
             q.query_map([], |r| r.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?
         };
@@ -303,4 +301,198 @@ pub(super) fn authorize(
     job["dispatched_ms"] = json!(ms);
     put_meta(c, &key, &job)?;
     Ok(json!({"outcome":"maintenance_permit","permit":permit,"kind":kind,"instant_ms":ms}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::{Connection, StatementStatus, params};
+    use serde_json::json;
+
+    #[test]
+    fn watch_candidates_match_current_prompt_identity_without_rescanning_history() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE streams(name TEXT PRIMARY KEY,row TEXT NOT NULL CHECK(json_valid(row)));
+             CREATE TABLE mail(id TEXT PRIMARY KEY,recipient TEXT NOT NULL,row TEXT NOT NULL CHECK(json_valid(row)),read_at TEXT);",
+        )
+        .unwrap();
+        let stream = |name: &str,
+                      state: &str,
+                      mode: &str,
+                      hold: bool,
+                      url: bool,
+                      lifetime: Value,
+                      tracking: Value| {
+            let row = json!({"state":state,"mode":mode,"hold":hold,"url":if url {json!("fixture")} else {Value::Null},"mail_lifetime":lifetime,"tracking_id":tracking});
+            db.execute(
+                "INSERT INTO streams VALUES(?,?)",
+                params![name, row.to_string()],
+            )
+            .unwrap();
+        };
+        let mail = |id: &str, name: &str, route: &str, lifetime: Value, read: bool| {
+            let row = json!({"delivery_route":route,"stream_lifetime":lifetime});
+            db.execute(
+                "INSERT INTO mail VALUES(?,?,?,?)",
+                params![
+                    id,
+                    format!("chatgpt:{name}"),
+                    row.to_string(),
+                    read.then_some("read")
+                ],
+            )
+            .unwrap();
+        };
+        for (name, state, mode, hold, url) in [
+            ("a-working", "working", "xhigh", false, true),
+            ("b-unknown", "unknown", "project", false, true),
+            ("c-resumable", "stopped", "project", false, true),
+            ("d-held", "stopped", "project", true, true),
+            ("e-xhigh-stopped", "stopped", "xhigh", false, true),
+            ("f-mail", "done", "xhigh", false, true),
+            ("h-stale", "done", "xhigh", false, true),
+            ("i-read", "done", "xhigh", false, true),
+            ("j-inbox", "done", "xhigh", false, true),
+            ("k-closed", "closed", "xhigh", false, true),
+            ("l-retired", "retired", "xhigh", false, true),
+            ("m-no-url", "done", "xhigh", false, false),
+            ("o-null-mail", "done", "xhigh", false, true),
+            ("p-held-mail", "stopped", "project", true, true),
+            ("q-xhigh-mail", "stopped", "xhigh", true, true),
+            ("r-wrong-recipient", "done", "xhigh", false, true),
+            ("z-unconfirmed", "unconfirmed", "xhigh", true, false),
+        ] {
+            stream(
+                name,
+                state,
+                mode,
+                hold,
+                url,
+                json!("current"),
+                json!("tracking"),
+            );
+        }
+        stream(
+            "g-fallback",
+            "done",
+            "xhigh",
+            false,
+            true,
+            Value::Null,
+            json!("fallback"),
+        );
+        stream(
+            "n-no-lifetime",
+            "done",
+            "xhigh",
+            false,
+            true,
+            Value::Null,
+            Value::Null,
+        );
+        for name in [
+            "f-mail",
+            "k-closed",
+            "l-retired",
+            "m-no-url",
+            "p-held-mail",
+            "q-xhigh-mail",
+        ] {
+            mail(name, name, "chatgpt_prompt", json!("current"), false);
+        }
+        mail(
+            "duplicate",
+            "f-mail",
+            "chatgpt_prompt",
+            json!("current"),
+            false,
+        );
+        mail(
+            "fallback",
+            "g-fallback",
+            "chatgpt_prompt",
+            json!("fallback"),
+            false,
+        );
+        mail(
+            "stale",
+            "h-stale",
+            "chatgpt_prompt",
+            json!("tracking"),
+            false,
+        );
+        mail("read", "i-read", "chatgpt_prompt", json!("current"), true);
+        mail("inbox", "j-inbox", "inbox", json!("current"), false);
+        mail(
+            "null-lifetime",
+            "n-no-lifetime",
+            "chatgpt_prompt",
+            Value::Null,
+            false,
+        );
+        mail(
+            "null-mail",
+            "o-null-mail",
+            "chatgpt_prompt",
+            Value::Null,
+            false,
+        );
+        mail(
+            "wrong-recipient",
+            "not-a-stream",
+            "chatgpt_prompt",
+            json!("current"),
+            false,
+        );
+        // The idle workload grows independently in both dimensions. The original
+        // correlated scan did roughly 128 * 3,000 visits here.
+        for i in 0..128 {
+            let name = format!("quiet-{i}");
+            stream(
+                &name,
+                "done",
+                "xhigh",
+                false,
+                true,
+                json!("current"),
+                Value::Null,
+            );
+        }
+        for i in 0..3000 {
+            mail(
+                &format!("history-{i}"),
+                &format!("quiet-{}", i % 128),
+                "chatgpt_prompt",
+                json!("current"),
+                true,
+            );
+        }
+        let mut q = db.prepare(WATCH_CANDIDATES_SQL).unwrap();
+        let names = q
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(
+            names,
+            [
+                "z-unconfirmed",
+                "a-working",
+                "b-unknown",
+                "c-resumable",
+                "f-mail",
+                "g-fallback",
+                "p-held-mail",
+                "q-xhigh-mail"
+            ]
+        );
+        let steps = q.get_status(StatementStatus::VmStep);
+        // Deterministic work bound, independent of wall clock and machine load.
+        assert!(
+            steps < 120_000,
+            "watch candidate query used {steps} VM steps"
+        );
+        eprintln!("watch candidate query: {steps} VM steps");
+    }
 }

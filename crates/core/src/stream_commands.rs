@@ -34,14 +34,19 @@ pub(super) fn conversation_url(url: &str) -> bool {
     conversation_id(url).is_some()
 }
 
-fn same_conversation(value: &Value, url: &str) -> bool {
+pub(super) fn same_conversation(value: &Value, url: &str) -> bool {
     value
         .as_str()
         .and_then(conversation_id)
         .is_some_and(|id| Some(id) == conversation_id(url))
 }
 
-fn conversation_owned_elsewhere(c: &Connection, n: &str, row: &Value, url: &str) -> Result<bool> {
+pub(super) fn conversation_owned_elsewhere(
+    c: &Connection,
+    n: &str,
+    row: &Value,
+    url: &str,
+) -> Result<bool> {
     if row["history"].as_array().is_some_and(|history| {
         history
             .iter()
@@ -49,13 +54,18 @@ fn conversation_owned_elsewhere(c: &Connection, n: &str, row: &Value, url: &str)
     }) {
         return Ok(true);
     }
-    let mut query = c.prepare("SELECT json_extract(row,'$.url') FROM streams WHERE name<>?")?;
+    let mut query = c.prepare("SELECT row FROM streams WHERE name<>?")?;
     let mut rows = query.query([n])?;
     while let Some(record) = rows.next()? {
-        let other: Option<String> = record.get(0)?;
-        if other
-            .as_deref()
-            .is_some_and(|other| conversation_id(other) == conversation_id(url))
+        let other: Value =
+            serde_json::from_str(&record.get::<_, String>(0)?).map_err(|_| "stream_row")?;
+        if same_conversation(&other["url"], url)
+            || same_conversation(&other["pending_url"], url)
+            || other["history"].as_array().is_some_and(|history| {
+                history
+                    .iter()
+                    .any(|old| same_conversation(&old["url"], url))
+            })
         {
             return Ok(true);
         }
@@ -82,10 +92,6 @@ pub(super) fn fenced(c: &Connection, n: &str, row: &Value) -> Result<bool> {
         [n], |r| r.get(0))?)
 }
 
-fn mode_limit(xhigh: bool) -> u64 {
-    if xhigh { 3 } else { 2 }
-}
-
 // The reservation covers the command round trip before the browser can start.
 // A granted browser effect gets the adapter's 400-second timeout plus cleanup.
 pub(super) const RESERVATION_MS: i64 = 60_000;
@@ -102,15 +108,52 @@ pub(super) fn reservation_expired(launch: &Value, ms: i64) -> bool {
     timestamp(&launch["reserved_at"]).is_none_or(|at| ms.saturating_sub(at) >= RESERVATION_MS)
 }
 
-pub(super) fn verified_live(row: &Value, ms: i64) -> bool {
-    !row["url"].is_null()
-        && row["url"].as_str().is_some_and(conversation_url)
+fn working_until(row: &Value) -> Option<i64> {
+    (row["url"].as_str().is_some_and(conversation_url)
         && row["liveness"]["url"] == row["url"]
-        && row["liveness"]["until_ms"]
-            .as_i64()
-            .is_some_and(|until| until > ms)
         && !["done", "retired", "closed", "admitted", "unconfirmed"]
-            .contains(&row["state"].as_str().unwrap_or(""))
+            .contains(&row["state"].as_str().unwrap_or("")))
+    .then(|| row["liveness"]["until_ms"].as_i64())
+    .flatten()
+}
+
+pub(super) fn verified_live(row: &Value, ms: i64) -> bool {
+    working_until(row).is_some_and(|until| until > ms)
+}
+
+pub(super) fn working_blocker(
+    c: &Connection,
+    name: &str,
+    row: &Value,
+    ms: i64,
+) -> Result<Option<&'static str>> {
+    if let Some(until) = working_until(row) {
+        return Ok(Some(if until > ms {
+            "verified_live"
+        } else {
+            "suspect_working"
+        }));
+    }
+    let (Some(url), Some(id)) = (row["url"].as_str(), row["tracking_id"].as_str()) else {
+        return Ok(None);
+    };
+    if row["state"] != "working" || !conversation_url(url) {
+        return Ok(None);
+    }
+    // A confirmed send establishes a working lifetime even before its first
+    // positive watcher observation. Manual tracking alone does not.
+    for kind in ["stream-launch", "stream-continuation"] {
+        let attempt = meta(c, &format!("{kind}:{id}"), Value::Null)?;
+        if attempt["name"] == name
+            && attempt["stage"] == "confirmed"
+            && [&attempt["readback"]["url"], &attempt["result"]["url"]]
+                .into_iter()
+                .any(|address| same_conversation(address, url))
+        {
+            return Ok(Some("suspect_working"));
+        }
+    }
+    Ok(None)
 }
 
 pub(super) fn record_liveness(row: &mut Value, outcome: &str, observed_at: &Value, ms: i64) {
@@ -146,6 +189,7 @@ pub(super) fn observe_liveness(row: &mut Value, result: &Value, ms: i64) {
         && result["turn_state"] == "complete"
         && result["stop_button"] != true
         && result["changing"] != true
+        && result["recovering"] != true
     {
         record_liveness(row, "stopped", &result["observed_at"], ms);
     }
@@ -158,14 +202,14 @@ pub(super) fn capacity_refusal(
     ms: i64,
 ) -> Result<Option<Value>> {
     let xhigh = mode == "xhigh";
-    let maximum = mode_limit(xhigh);
     let capacity = meta(c, "snapshot:capacity.json", json!({}))?;
-    let limit = capacity[if xhigh { "xhigh" } else { "pro" }]
-        .as_u64()
-        .unwrap_or(maximum)
-        .min(maximum);
-    let mut blockers = Vec::new();
-    let mut conversations = std::collections::BTreeSet::new();
+    let limit = if xhigh {
+        capacity["xhigh"].as_u64().unwrap_or(3).min(3)
+    } else {
+        capacity["pro"].as_u64().unwrap_or(2)
+    };
+    let mut blockers: Vec<Value> = Vec::new();
+    let mut conversations = std::collections::BTreeMap::new();
     let mut query = c.prepare(
         "SELECT s.name,s.row,launch.value,continuation.value FROM streams s
          LEFT JOIN meta launch ON launch.key='stream-launch:' || json_extract(s.row,'$.launch_pending')
@@ -183,11 +227,19 @@ pub(super) fn capacity_refusal(
                 .map_err(|_| "storage")?
                 .as_bytes(),
         )?;
-        if verified_live(&row, ms) {
-            if let Some(id) = row["url"].as_str().and_then(conversation_id)
-                && conversations.insert(id.to_owned())
-            {
-                blockers.push(json!({"name":name,"reason":"verified_live","until_ms":row["liveness"]["until_ms"]}));
+        if let Some(id) = row["url"].as_str().and_then(conversation_id)
+            && let Some(reason) = working_blocker(c, &name, &row, ms)?
+        {
+            let blocker = if reason == "verified_live" {
+                json!({"name":name,"reason":reason,"until_ms":row["liveness"]["until_ms"]})
+            } else {
+                json!({"name":name,"reason":reason})
+            };
+            let index = *conversations.entry(id.to_owned()).or_insert(blockers.len());
+            if index == blockers.len() {
+                blockers.push(blocker);
+            } else if blockers[index]["reason"] == "suspect_working" && reason == "verified_live" {
+                blockers[index] = blocker;
             }
             continue;
         }
@@ -277,9 +329,10 @@ pub fn probe(c: &Connection, name: &str, ms: i64) -> Result<Value> {
     let Some((kind, pending)) = binding(c, name, &row)? else {
         return Ok(Value::Null);
     };
-    if !(row["state"] == "unconfirmed" || (row["state"] == "closed" && kind == "launch"))
+    if !(row["state"] == "unconfirmed"
+        || (matches!(row["state"].as_str(), Some("closed" | "done")) && kind == "launch"))
         || !["attempted", "uncertain"].contains(&pending["stage"].as_str().unwrap_or(""))
-        || attempt_in_flight(&pending, ms)
+        || (attempt_in_flight(&pending, ms) && pending["locator"].is_null())
     {
         return Ok(Value::Null);
     }
@@ -289,7 +342,9 @@ pub fn probe(c: &Connection, name: &str, ms: i64) -> Result<Value> {
     } else {
         &pending["previous"]["url"]
     };
-    let seen = if continuation {
+    let seen = if pending["locator"].is_string() {
+        &pending["locator"]
+    } else if continuation {
         &row["pending_url"]
     } else {
         &row["url"]
@@ -353,6 +408,93 @@ fn open(c: &Connection, ms: i64) -> Result<()> {
     Ok(())
 }
 
+// A locator is not a send acknowledgement. Project only the address and
+// original attempt binding, leaving the dispatch fence and capacity intact.
+fn project_locator(row: &mut Value, launch: &Value, url: &str, at: &str) {
+    if row["tracking_id"] == launch["id"] && same_conversation(&row["url"], url) {
+        row["url"] = json!(url);
+        return;
+    }
+    let previous = &launch["previous"];
+    let mut history = previous["history"].as_array().cloned().unwrap_or_default();
+    if previous["url"]
+        .as_str()
+        .is_some_and(|_| !same_conversation(&previous["url"], url))
+    {
+        let mut old = previous.clone();
+        old.as_object_mut().unwrap().remove("history");
+        history.push(old);
+    }
+    let mut watch = row["research_watch"].clone();
+    *row = json!({"url":url,"prompt":launch["prompt"],"parent":launch["parent"],"browser":launch["browser"],
+        "mode":launch["mode"],"task":launch["task"],"started":at,"state":"unconfirmed",
+        "hold":true,"history":history,"tracking_id":launch["id"],"launch_pending":launch["id"]});
+    if !watch["suspect_at"].is_null() {
+        watch["url"] = json!(url);
+        row["research_watch"] = watch;
+    }
+}
+
+fn save_locator(c: &Connection, body: &Value, at: &str) -> Result<Value> {
+    let id = text(body, "launch")?;
+    let url = text(body, "url")?;
+    if !conversation_url(url) {
+        return Err("stream_url".into());
+    }
+    let (key, mut attempt, continuation) = {
+        let key = format!("stream-launch:{id}");
+        let launch = meta(c, &key, Value::Null)?;
+        if launch.is_null() {
+            let key = format!("stream-continuation:{id}");
+            let pending = meta(c, &key, Value::Null)?;
+            (key, pending, true)
+        } else {
+            (key, launch, false)
+        }
+    };
+    let n = text(&attempt, "name")?.to_owned();
+    let response = json!({"outcome":"stream_locator","launch":id,"url":url});
+    if attempt["locator"].is_string() {
+        return if same_conversation(&attempt["locator"], url) {
+            Ok(response)
+        } else {
+            Err("stream_locator_conflict".into())
+        };
+    }
+    if attempt["id"] != id || attempt["stage"] != "attempted" || attempt["purpose"] == "mail" {
+        return Err("stream_locator_binding".into());
+    }
+    let mut row = stream(c, &n)?;
+    let previous = if continuation {
+        &attempt["url"]
+    } else {
+        &attempt["previous"]["url"]
+    };
+    let bound = if continuation {
+        row["continuation_request"]["id"] == id && row["url"] == attempt["url"]
+    } else {
+        row["launch_pending"] == id
+    };
+    if !bound || same_conversation(previous, url) || conversation_owned_elsewhere(c, &n, &row, url)?
+    {
+        return Err("stream_locator_binding".into());
+    }
+    attempt["locator"] = json!(url);
+    attempt["locator_at"] = json!(at);
+    // A late checkpoint must not reopen a closed stream. Its own attempt
+    // still retains the address for exact readback.
+    if row["state"] != "closed" {
+        if continuation {
+            row["pending_url"] = json!(url);
+        } else {
+            project_locator(&mut row, &attempt, url, at);
+        }
+        put_stream(c, &n, &row)?;
+    }
+    put_meta(c, &key, &attempt)?;
+    Ok(response)
+}
+
 pub(super) fn apply(c: &Connection, id: &str, body: &Value, at: &str, ms: i64) -> Result<Value> {
     match text(body, "op")? {
         "stream_begin" => {
@@ -377,14 +519,17 @@ pub(super) fn apply(c: &Connection, id: &str, body: &Value, at: &str, ms: i64) -
                 Err(error) => return Err(error),
             };
             let mut row = previous.clone();
+            if row["provider_close"]["pending"] == true {
+                return Ok(stream_refusal(n, "stream_provider_stopping"));
+            }
             if fenced(c, n, &row)? {
                 return Ok(stream_refusal(n, "stream_dispatch_fenced"));
             }
             if super::stream_mail::waiting(c, n, &row)? {
                 return Ok(stream_refusal(n, "stream_mail_pending"));
             }
-            if verified_live(&row, ms) {
-                return Ok(stream_refusal(n, "verified_live"));
+            if let Some(reason) = working_blocker(c, n, &row, ms)? {
+                return Ok(stream_refusal(n, reason));
             }
             if let Some(refusal) = capacity_refusal(c, mode, n, ms)? {
                 return Ok(refusal);
@@ -397,7 +542,6 @@ pub(super) fn apply(c: &Connection, id: &str, body: &Value, at: &str, ms: i64) -
             for field in [
                 "research_watch",
                 "liveness",
-                "mail_lifetime",
                 "mail_user_message_id",
                 "mail_turns",
                 "mail_check",
@@ -479,6 +623,7 @@ pub(super) fn apply(c: &Connection, id: &str, body: &Value, at: &str, ms: i64) -
             put_meta(c, &key, &launch)?;
             Ok(response)
         }
+        "stream_locator" => save_locator(c, body, at),
         "stream_result" => {
             let launch_id = text(body, "launch")?;
             let key = format!("stream-launch:{launch_id}");
@@ -496,6 +641,14 @@ pub(super) fn apply(c: &Connection, id: &str, body: &Value, at: &str, ms: i64) -
                 return Ok(launch["response"].clone());
             }
             if !launch["readback"].is_null() {
+                super::governors::chatgpt_notices(
+                    c,
+                    &n,
+                    &launch["mode"],
+                    &result["provider_notices"],
+                    at,
+                    ms,
+                )?;
                 let response = json!({"outcome":"stream_result","stream":n,"state":launch["readback_response"]["state"],"stage":"confirmed"});
                 launch["result_hash"] = json!(result_hash);
                 launch["response"] = response.clone();
@@ -509,35 +662,48 @@ pub(super) fn apply(c: &Connection, id: &str, body: &Value, at: &str, ms: i64) -
             if launch["stage"] != "attempted" {
                 return Err("stream_not_attempted".into());
             }
+            super::governors::chatgpt_notices(
+                c,
+                &n,
+                &launch["mode"],
+                &result["provider_notices"],
+                at,
+                ms,
+            )?;
             let closed = row["state"] == "closed";
-            let url = result["url"].as_str().filter(|url| conversation_url(url));
-            let confirmed = result["ok"] == true && result["sent"] != false && url.is_some();
+            let reported = result["url"].as_str().filter(|url| conversation_url(url));
+            let locator = launch["locator"].as_str();
+            if locator.is_some_and(|_| {
+                reported.is_some_and(|url| !same_conversation(&launch["locator"], url))
+            }) || (locator.is_some() && result["sent"] == false)
+            {
+                return Err("stream_locator_conflict".into());
+            }
+            let url = reported.or(locator);
+            let confirmed = result["ok"] == true && result["sent"] != false && reported.is_some();
             let refused = result["sent"] == false && result["ok"] == false;
+            if let Some(url) = url.filter(|_| !refused) {
+                if same_conversation(&launch["previous"]["url"], url)
+                    || conversation_owned_elsewhere(c, &n, &row, url)?
+                {
+                    return Err("stream_locator_binding".into());
+                }
+            }
             // Closing is final even if a previously granted browser send settles later.
             if let Some(url) = url.filter(|_| !refused && !closed) {
-                let mut watch = row["research_watch"].clone();
-                let previous = &launch["previous"];
-                let mut history = previous["history"].as_array().cloned().unwrap_or_default();
-                if previous["url"].as_str().is_some_and(|old| old != url) {
-                    let mut old = previous.clone();
-                    old.as_object_mut().unwrap().remove("history");
-                    history.push(old);
-                }
-                row = json!({"url":url,"prompt":launch["prompt"],"parent":launch["parent"],"browser":launch["browser"],
-                    "mode":launch["mode"],"task":launch["task"],"started":at,"state":if confirmed{"working"}else{"unconfirmed"},
-                    "hold":!confirmed || launch["mode"]=="xhigh","history":history,
-                    "tracking_id":launch_id,"launch_pending":launch_id});
-                if confirmed {
-                    record_liveness(
-                        &mut row,
-                        result["activity"].as_str().unwrap_or(""),
-                        &result["observed_at"],
-                        ms,
-                    );
-                }
-                if !watch["suspect_at"].is_null() {
-                    watch["url"] = json!(url);
-                    row["research_watch"] = watch;
+                let done = row["state"] == "done" && row["tracking_id"] == launch_id;
+                project_locator(&mut row, &launch, url, at);
+                if !done {
+                    row["state"] = json!(if confirmed { "working" } else { "unconfirmed" });
+                    row["hold"] = json!(!confirmed || launch["mode"] == "xhigh");
+                    if confirmed {
+                        record_liveness(
+                            &mut row,
+                            result["activity"].as_str().unwrap_or(""),
+                            &result["observed_at"],
+                            ms,
+                        );
+                    }
                 }
             } else if refused && !closed {
                 row = launch["previous"].clone();
@@ -623,8 +789,9 @@ pub(super) fn apply(c: &Connection, id: &str, body: &Value, at: &str, ms: i64) -
                 return Err("stream_readback_binding".into());
             }
             let closed = row["state"] == "closed";
+            let done = row["state"] == "done" && row["tracking_id"] == attempt;
             let response = json!({"outcome":"stream_reconciled","launch":attempt,
-                "state":if closed { "closed" } else { state }});
+                "state":if closed { "closed" } else if done { "done" } else { state }});
             // Exact send evidence and the acknowledgement of the original callback are independent.
             pending["stage"] = json!("confirmed");
             pending["readback"] = readback.clone();
@@ -644,7 +811,7 @@ pub(super) fn apply(c: &Connection, id: &str, body: &Value, at: &str, ms: i64) -
             if kind == "continuation" {
                 super::project_watch::adopt_continuation(&mut row, &pending, url, at)?;
             } else {
-                if row["url"] != url {
+                if !same_conversation(&row["url"], url) {
                     let previous = &pending["previous"];
                     let mut history = previous["history"].as_array().cloned().unwrap_or_default();
                     if previous["url"].is_string() {
@@ -655,24 +822,33 @@ pub(super) fn apply(c: &Connection, id: &str, body: &Value, at: &str, ms: i64) -
                     row["history"] = json!(history);
                 }
                 // Reconciliation confirms a fresh assignment, unlike a continuation.
-                super::checkouts::clear(&mut row);
+                if row["tracking_id"] != attempt {
+                    super::checkouts::clear(&mut row);
+                }
                 row["url"] = json!(url);
                 row["prompt"] = pending["prompt"].clone();
                 row["task"] = pending["task"].clone();
                 row["parent"] = pending["parent"].clone();
                 row["browser"] = pending["browser"].clone();
                 row["tracking_id"] = json!(attempt);
-                row["hold"] = json!(row["mode"] == "xhigh" || pending["previous"]["hold"] == true);
+                if !done {
+                    row["hold"] =
+                        json!(row["mode"] == "xhigh" || pending["previous"]["hold"] == true);
+                }
                 let fields = row.as_object_mut().unwrap();
+                fields.remove("mail_lifetime");
+                fields.remove("legacy_report_tracking");
                 fields.remove("launch_pending");
                 fields.remove("check_error");
             }
             if row["research_watch"].is_object() {
                 row["research_watch"]["url"] = json!(url);
             }
-            row["state"] = json!(state);
-            row["checked"] = json!(at);
-            record_liveness(&mut row, state, &readback["observed_at"], ms);
+            if !done {
+                row["state"] = json!(state);
+                row["checked"] = json!(at);
+                record_liveness(&mut row, state, &readback["observed_at"], ms);
+            }
             put_meta(c, &key, &pending)?;
             put_stream(c, n, &row)?;
             Ok(response)

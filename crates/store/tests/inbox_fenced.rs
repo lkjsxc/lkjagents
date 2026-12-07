@@ -40,7 +40,7 @@ impl Fixture {
         Inbox::open(&self.0, NAME).unwrap()
     }
     fn admit(&self, id: &str, body: &str, kind: Kind) {
-        mail::admit_options(&self.0, id, NAME, "fixture", body, None, 1000, kind).unwrap();
+        mail::admit_options(&self.0, id, NAME, "fixture", body, None, 1000, kind, None).unwrap();
     }
     fn block(&self, id: &str) -> String {
         let row: String = self

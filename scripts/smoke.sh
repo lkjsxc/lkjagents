@@ -1,29 +1,67 @@
 #!/usr/bin/env bash
 set -euo pipefail
 root=$(cd -- "$(dirname -- "$0")/.." && pwd)
-binary=$(realpath "${1:-$root/target/debug/crew}")
-sandbox=$(mktemp -d)
-trap 'if [[ -n ${pid:-} ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi; rm -rf -- "$sandbox"' EXIT
+binary=$(realpath -- "${1:-$root/target/debug/crew}")
+[[ -x "$binary" ]] || { echo "Build the crew binary first: $binary" >&2; exit 1; }
 umask 077
+sandbox=$(mktemp -d)
+pid=
+stop_core() {
+    if [[ -n "$pid" ]]; then
+        kill "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
+        pid=
+    fi
+}
+cleanup() {
+    stop_core
+    rm -rf -- "$sandbox"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 mkdir "$sandbox/home" "$sandbox/state"
-export HOME="$sandbox/home" CREW_STATE="$sandbox/state"
-unset CREW_NAME CREW_PARENT CREW_BROWSER_DIR CREW_BROWSER_INSTANCE
-"$binary" --help > "$sandbox/help"
-"$binary" core --config "$root/examples/core.json" > "$sandbox/core.log" 2>&1 &
-pid=$!
-for _ in {1..100}; do
-    [[ -S "$CREW_STATE/core.sock" ]] && break
-    kill -0 "$pid" || { cat "$sandbox/core.log" >&2; exit 1; }
-    sleep .1
-done
-[[ -S "$CREW_STATE/core.sock" ]]
-"$binary" status > "$sandbox/status.json"
-"$binary" send lead --from owner --id public-smoke 'public smoke message' > "$sandbox/send.json"
-for _ in {1..50}; do
-    if "$binary" inbox lead > "$sandbox/inbox" && grep -q 'public smoke message' "$sandbox/inbox"; then break; fi
-    sleep .1
-done
-grep -q 'public smoke message' "$sandbox/inbox"
-"$binary" inbox lead > "$sandbox/second"
-! grep -q 'public smoke message' "$sandbox/second"
-printf '%s\n' 'lkjagents smoke: core, status, addressed mail and inbox acknowledgement passed'
+crew=(env -i PATH=/usr/bin:/bin HOME="$sandbox/home" CREW_STATE="$sandbox/state" "$binary")
+
+start_core() {
+    "${crew[@]}" core --config "$root/examples/core.json" > "$sandbox/core.log" 2>&1 &
+    pid=$!
+    for _ in {1..100}; do
+        if "${crew[@]}" status > /dev/null 2>&1; then return; fi
+        kill -0 "$pid" 2>/dev/null || break
+        sleep .1
+    done
+    echo "Core did not answer crew status" >&2
+    cat "$sandbox/core.log" >&2
+    return 1
+}
+
+message='Please review the parser change.'
+send=(send lead --from owner --id parser-review "$message")
+start_core
+"${crew[@]}" "${send[@]}" > "$sandbox/send"
+stop_core
+start_core
+"${crew[@]}" "${send[@]}" > "$sandbox/retry"
+python3 - "$sandbox/send" "$sandbox/retry" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+first, retry = (json.loads(Path(path).read_text()) for path in sys.argv[1:])
+if (first.get("outcome"), retry.get("outcome")) != ("admitted", "noop"):
+    sys.exit("Expected one admission and one duplicate acknowledgement")
+if first["mail_id"] != retry["mail_id"] or first["body_hash"] != retry["body_hash"]:
+    sys.exit("The retry acknowledged a different message")
+PY
+"${crew[@]}" inbox lead > "$sandbox/first"
+[[ $(grep -Fxc -- "$message" "$sandbox/first") == 1 ]]
+"${crew[@]}" inbox lead > "$sandbox/second"
+grep -Fxq '(no unread mail for lead)' "$sandbox/second"
+if grep -Fxq -- "$message" "$sandbox/second"; then
+    echo "A second inbox read repeated the message" >&2
+    exit 1
+fi
+"${crew[@]}" inbox lead --all > "$sandbox/history"
+[[ $(grep -Fxc -- "$message" "$sandbox/history") == 1 ]]
+echo 'PASS: mail survived a Core restart, retry added no duplicate, and the read is in history.'

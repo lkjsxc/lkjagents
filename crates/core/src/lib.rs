@@ -1,4 +1,5 @@
 //! Durable lifecycle authority with independently supervised session holders.
+mod agent_snapshot;
 pub mod automation;
 pub mod checkouts;
 mod claude_admission;
@@ -11,6 +12,7 @@ mod governors;
 pub mod jobs;
 pub mod launch;
 mod maintenance;
+mod native_auth;
 mod native_lifecycle;
 #[cfg(test)]
 mod owner_post_tests;
@@ -19,13 +21,15 @@ mod refresh;
 mod refresh_units;
 pub mod release;
 mod runtime;
+pub mod storage;
+mod stream_close;
 mod stream_commands;
 mod stream_mail;
 mod units;
 mod watch;
 pub mod worker_fuel;
+mod worktree_cache;
 use chrono::{DateTime, SecondsFormat, Utc};
-pub use claude_admission::preflight_claude_spawn;
 pub use commands::parent_chains;
 use crew_session::{Client, LaunchSpec};
 use crew_store::{
@@ -132,8 +136,11 @@ pub struct Core {
     lead_bootstrap_mail: Option<String>,
     owner_posts: bool,
     detached_jobs: bool,
+    parked_config: Option<launch::Config>,
+    job_maintenance_errors: BTreeMap<String, String>,
     reconcile_seen: BTreeMap<(String, String), NativeRootFingerprint>,
     worker_fuel: worker_fuel::Meter,
+    agents_snapshot: agent_snapshot::AgentSnapshot,
 }
 impl Core {
     pub fn open(state: &Path, clock: Clock) -> Result<Self> {
@@ -141,6 +148,24 @@ impl Core {
     }
 
     fn open_with_bootstrap(
+        state: &Path,
+        clock: Clock,
+        lead_bootstrap_mail: Option<String>,
+        owner_posts: bool,
+        detached_jobs: bool,
+    ) -> Result<Self> {
+        let mut core = Self::open_unticked(
+            state,
+            clock,
+            lead_bootstrap_mail,
+            owner_posts,
+            detached_jobs,
+        )?;
+        core.tick()?;
+        Ok(core)
+    }
+
+    fn open_unticked(
         state: &Path,
         clock: Clock,
         lead_bootstrap_mail: Option<String>,
@@ -158,8 +183,11 @@ impl Core {
             lead_bootstrap_mail,
             owner_posts,
             detached_jobs,
+            parked_config: None,
+            job_maintenance_errors: BTreeMap::new(),
             reconcile_seen: BTreeMap::new(),
             worker_fuel: worker_fuel::Meter::default(),
+            agents_snapshot: agent_snapshot::AgentSnapshot::default(),
         };
         if !core.is_frozen()? {
             core.check_clock()?;
@@ -167,7 +195,6 @@ impl Core {
                 core.receipt.database().execute("INSERT INTO principals(name,kind,state) VALUES(?,'resident','live') ON CONFLICT(name) DO NOTHING",[name])?;
             }
         }
-        core.tick()?;
         Ok(core)
     }
     pub fn is_frozen(&self) -> Result<bool> {
@@ -548,14 +575,15 @@ impl Core {
             return Err("delivery_fenced".into());
         }
         let spec = self.clients[&caller.native_id].spec.clone();
-        if !self.refresh_mail_allowed(&spec.native_id, id)? {
+        let gate = self.refresh_gate(&spec.native_id)?;
+        if !gate.pull_allowed(self.receipt.database(), &spec.native_id, id)? {
             return Err("lead_refresh_input_fenced".into());
         }
         if state.as_deref() == Some("admitted")
             && spec.claude_subscription_governed()
             && !claude_admission::body_claimed(
                 self.receipt.database(),
-                id,
+                gate.admission_mail(id),
                 &spec.native_id,
                 &spec.model,
             )?
@@ -608,6 +636,7 @@ impl Core {
         if self.is_frozen()? {
             // Retain evidence from already attempted work without delivering
             // another payload, timer, wake, command or scheduled producer.
+            self.observe_native_auth(self.clock.now_ms())?;
             self.service_native(false, false)?;
             self.reconcile()?;
             return Ok(
@@ -626,6 +655,7 @@ impl Core {
         self.process_commands(ms)?;
         self.receipt.expire(ms)?;
         self.recover()?;
+        self.observe_native_auth(ms)?;
         let busy = self.health()?;
         self.check_worker_fuel(ms)?;
         self.mark_unreachable_startups(ms)?;
@@ -649,6 +679,7 @@ impl Core {
             )?);
         self.service_native(!held && (!resting || api_only), api_only)?;
         if held || resting {
+            self.reconcile_parked_workers(ms)?;
             let wakes = if api_only { self.wake(true, &busy)? } else { 0 };
             return Ok(
                 json!({"outcome":"tick","held":held,"resting":resting,"dispatches":0,"timers":0,"wakes":wakes,"xhigh_alarms":xhigh_alarms}),
@@ -656,6 +687,7 @@ impl Core {
         }
         if self.lead_bootstrap_mail.is_some() {
             // The cutover config survives Core restarts and keeps ordinary work queued until release.
+            self.reconcile_parked_workers(ms)?;
             let wakes = self.wake(false, &busy)?;
             return Ok(
                 json!({"outcome":"tick","dispatches":0,"timers":0,"wakes":wakes,"xhigh_alarms":xhigh_alarms}),
@@ -663,6 +695,8 @@ impl Core {
         }
         let timers = self.fire_timers(ms)?;
         let dispatches = self.dispatch()?;
+        // Choose a parked successor before delivering ordinary notifications.
+        self.reconcile_parked_workers(ms)?;
         let wakes = self.wake(false, &busy)?;
         Ok(
             json!({"outcome":"tick","dispatches":dispatches,"timers":timers,"wakes":wakes,"xhigh_alarms":xhigh_alarms}),
@@ -826,8 +860,8 @@ impl Core {
                 continue;
             };
             let spec = self.clients[&native].spec.clone();
-            let (refreshing, bootstrap) = self.refresh_gate(&native)?;
-            if refreshing || bootstrap.is_some() {
+            let gate = self.refresh_gate(&native)?;
+            if gate.old || gate.bootstrapping || gate.pull_only().is_some() {
                 continue;
             }
             if spec.provider != "e1-fake" {
@@ -874,23 +908,24 @@ impl Core {
         Ok(sent)
     }
     fn wake(&mut self, api_only: bool, busy: &BTreeSet<String>) -> Result<usize> {
-        let agents = commands::meta(self.receipt.database(), "snapshot:agents.json", json!({}))?;
-        let rows: Vec<(String, String, bool)> = {
+        let agents = self.agents_snapshot.read(self.receipt.database())?;
+        let rows: Vec<(String, String, String, bool)> = {
             // Match service_native's FIFO so the wake and inbox select the same queue head.
             let mut q = self.receipt.database().prepare(
-                "SELECT m.id,m.recipient,w.id IS NOT NULL FROM mail m LEFT JOIN task_policy t ON m.task_id=t.id
-                 LEFT JOIN wakes w ON w.id='wake:'||m.id
+                "SELECT m.id,m.recipient,r.native_id,w.id IS NOT NULL FROM mail m LEFT JOIN task_policy t ON m.task_id=t.id
+                 JOIN mail_routes r ON r.recipient=m.recipient
+                 LEFT JOIN wakes w ON w.id='wake:'||m.id AND w.native_id=r.native_id AND w.endpoint=r.endpoint
                  WHERE m.delivery='admitted' AND m.read_at IS NULL
                  AND NOT EXISTS(SELECT 1 FROM meta WHERE key='mail-output:'||m.id)
                  AND (m.task_id IS NULL OR t.mail_eligible)
                  AND w.delivered_at IS NULL
                  ORDER BY m.rowid",
             )?;
-            q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
                 .collect::<rusqlite::Result<_>>()?
         };
         let mut sent = 0;
-        for (mid, recipient, pending) in rows {
+        for (mid, recipient, native, pending) in rows {
             if let Some(lifetime) = agents[&recipient]["spawn_request"].as_str()
                 && worker_fuel::breaker::pending(self.receipt.database(), lifetime)?
             {
@@ -899,14 +934,9 @@ impl Core {
             if !self.bootstrap_mail_allowed(&recipient, &mid) {
                 continue;
             }
-            let Some(native) = self
-                .clients
-                .iter()
-                .find(|(_, c)| c.spec.recipient == recipient)
-                .map(|(id, _)| id.clone())
-            else {
+            if !self.clients.contains_key(&native) {
                 continue;
-            };
+            }
             // A busy holder can retry pending wakes on the first idle tick.
             if pending && busy.contains(&native) {
                 continue;
@@ -914,13 +944,25 @@ impl Core {
             if self.principal(&recipient, Some(&native)).is_err() {
                 continue;
             }
-            if !self.refresh_mail_allowed(&native, &mid)? {
+            if !self
+                .refresh_gate(&native)?
+                .wake_allowed(self.receipt.database(), &native, &mid)?
+            {
                 continue;
             }
             if api_only && !self.clients[&native].spec.claude_api() {
                 continue;
             }
-            let governed = self.clients[&native].spec.claude_subscription_governed();
+            let spec = &self.clients[&native].spec;
+            let identity = if spec.claude_included() {
+                native_auth::claude_credential_identity()
+            } else {
+                Value::Null
+            };
+            if !native_auth::wake_allowed(self.receipt.database(), spec, &identity)? {
+                continue;
+            }
+            let governed = spec.claude_subscription_governed();
             let model = self.clients[&native].spec.model.clone();
             let ms = self.clock.now_ms();
             if governed
@@ -945,16 +987,8 @@ impl Core {
                 Err(_) => continue,
             };
             let mut request = json!({"op":"wake","text":wake["text"],"wake_id":wid});
-            if self.clients[&native].spec.claude_included() {
-                use std::os::unix::fs::MetadataExt;
-                // Compare the projected source identity before crossing the
-                // holder's input fence.
-                if let Ok(file) = std::fs::symlink_metadata("/home/agent/.claude/.credentials.json")
-                    && file.is_file()
-                {
-                    request["claude_credential_identity"] =
-                        json!([file.dev(), file.ino(), file.mtime(), file.mtime_nsec()]);
-                }
+            if !identity.is_null() {
+                request["claude_credential_identity"] = identity;
             }
             let result = match self.session_call(&native, request) {
                 Ok(result) => result,
@@ -1093,18 +1127,42 @@ impl Core {
     }
     pub fn status(&self) -> Result<Value> {
         let mut q=self.receipt.database().prepare("SELECT native_id,recipient,state,driver,generation,record_root FROM sessions ORDER BY native_id")?;
-        let rows=q.query_map([],|r|Ok(json!({"native_id":r.get::<_,String>(0)?,"recipient":r.get::<_,Option<String>>(1)?,
+        let mut rows=q.query_map([],|r|Ok(json!({"native_id":r.get::<_,String>(0)?,"recipient":r.get::<_,Option<String>>(1)?,
             "state":r.get::<_,String>(2)?,"driver":r.get::<_,Option<String>>(3)?,"generation":r.get::<_,Option<String>>(4)?,
             "record_root":r.get::<_,Option<String>>(5)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
         let registry = commands::meta(self.receipt.database(), "snapshot:agents.json", json!({}))?;
         let parent_chains = parent_chains(self.receipt.database(), &registry)?;
-        let native_failures: Vec<_> = registry
+        let mut native_failures: Vec<_> = registry
             .as_object()
             .into_iter()
             .flatten()
             .filter(|(_, agent)| agent["status"] == "failed")
             .map(|(name, agent)| json!({"name":name,"outcome":agent["outcome"]}))
             .collect();
+        native_failures.extend(self.pending_spawn_failures(&registry)?);
+        for row in &mut rows {
+            if !matches!(row["state"].as_str(), Some("running" | "dead")) {
+                continue;
+            }
+            let native = row["native_id"].as_str().unwrap();
+            let current: bool = self.receipt.database().query_row(
+                "SELECT EXISTS(SELECT 1 FROM mail_routes WHERE native_id=?)",
+                [native],
+                |r| r.get(0),
+            )?;
+            if current && let Some(failure) = native_auth::failure(self.receipt.database(), native)?
+            {
+                if !native_failures
+                    .iter()
+                    .any(|existing| existing["name"] == row["recipient"])
+                {
+                    native_failures
+                        .push(json!({"name":row["recipient"],"outcome":failure["reason"]}));
+                }
+                row["state"] = json!("failed");
+                row["failure"] = failure["reason"].clone();
+            }
+        }
         let models: serde_json::Map<String, Value> =
             crew_store::model_policy::live(&self.state, self.receipt.database(), &registry)?
                 .iter()

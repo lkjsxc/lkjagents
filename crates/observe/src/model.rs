@@ -27,6 +27,9 @@ pub struct Model {
     pub store_mode: bool,
     pub native: BTreeMap<String, Value>,
     pub seat_models: BTreeMap<String, (String, String)>,
+    pub holder_evidence: BTreeMap<String, Value>,
+    pub delegated: BTreeMap<String, usize>,
+    pub wait_reasons: BTreeMap<String, String>,
     /// Core model policy joined with what each agent runs (`crew_store::model_policy::summary`).
     pub model_states: BTreeMap<String, Value>,
     pub screens: HashMap<String, Value>,
@@ -104,6 +107,9 @@ impl Model {
             store_mode: false,
             native: BTreeMap::new(),
             seat_models: BTreeMap::new(),
+            holder_evidence: BTreeMap::new(),
+            delegated: BTreeMap::new(),
+            wait_reasons: BTreeMap::new(),
             model_states: BTreeMap::new(),
             screens: HashMap::new(),
             screen_sources: HashMap::new(),
@@ -219,7 +225,11 @@ impl Model {
             return None;
         }
         let reg = registry.unwrap_or(&Value::Null);
-        let external = head.is_some_and(|record| record.vendor.is_external());
+        let external = self
+            .holder_evidence
+            .get(name)
+            .is_some_and(|h| h["state"] != "parked")
+            || head.is_some_and(|record| record.vendor.is_external());
         let active = self.seat_models.get(name);
         let kind = active
             .map(|(backend, _)| backend.as_str())
@@ -264,11 +274,40 @@ impl Model {
             .filter(|r| r.pinned)
             .map(|r| r.turn.state.as_str());
         let last_activity = record.as_ref().and_then(|r| r.last_line_at.as_deref());
+        let holder = self.holder_evidence.get(name);
+        // A completed handoff advisory cannot mask a later, positively observed turn.
+        let resumed = holder.is_some_and(|h| h["state"] == "parked")
+            && record
+                .as_ref()
+                .is_some_and(|r| r.pinned && (r.turn.state == "in_turn" || r.open_tool.is_some()));
+        let holder = if resumed { None } else { holder };
+        let reason = self
+            .wait_reasons
+            .get(name)
+            .filter(|v| !resumed || *v != "parked, handoff ready");
+
+        let waiting = holder
+            .is_some_and(|h| matches!(h["state"].as_str(), Some("parked" | "idle")))
+            || (holder.is_none()
+                && state == Some("idle")
+                && record.as_ref().is_some_and(|r| r.open_tool.is_none()));
+        let count = self.delegated.get(name).copied().unwrap_or(0);
+        let delegated_wait =
+            waiting && count > 0 && reason.is_none_or(|r| r == "parked, handoff ready");
+        let delegated_reason = delegated_wait.then(|| {
+            format!(
+                "{count} active detached job{}",
+                if count == 1 { "" } else { "s" }
+            )
+        });
+        let reason = delegated_reason.as_ref().or(reason);
 
         Some(
             json!({"name":name,"kind":kind,"model":model,"effort":effort,
             "model_state":self.model_states.get(name),
+            "holder":holder,"wait_reason":reason,"waiting_on_job":delegated_wait,"active_detached_jobs":count,
             "agent_name":name,"provider":kind,"state":state,"started":crate::provider_agents::time(&reg["started"]),
+            "seat_started":crate::provider_agents::time(&reg["seat_started"]),
             "last_activity":last_activity,"task":task,"url":null,
             "parent":reg["parent"],"cwd":reg["cwd"],
             "registry":registry.map(|r|json!({"status":r["status"],"started":r["started"],"closed":r["closed"]})),
@@ -303,7 +342,14 @@ impl Model {
         object(&self.document("streams"))
             .into_iter()
             .filter(|(name, _)| crew_web::dto::valid_name(name))
-            .map(|(name, row)| crate::provider_agents::stream(&name, &row))
+            .map(|(name, row)| {
+                let mut value = crate::provider_agents::stream(&name, &row);
+                let owner = format!("chatgpt:{name}");
+                value["wait_reason"] = json!(self.wait_reasons.get(&owner));
+                value["active_detached_jobs"] =
+                    json!(self.delegated.get(&owner).copied().unwrap_or(0));
+                value
+            })
             .collect()
     }
     fn job_rows(&self) -> Vec<Value> {
@@ -326,8 +372,8 @@ impl Model {
                 let closed = row["closed"].as_str()?;
                 let timestamp = DateTime::parse_from_rfc3339(closed).ok()?;
                 let age = chrono::Utc::now().signed_duration_since(timestamp);
-                (age.num_seconds() >= 0 && age.num_seconds() < 86400)
-                    .then(|| json!({"name":name,"closed":timestamp.to_rfc3339()}))
+                (age.num_seconds() >= 0)
+                    .then(|| json!({"name":name,"started":crate::provider_agents::time(&row["started"]),"closed":timestamp.to_rfc3339(),"state":if row["status"] == "failed" {"failed"} else {"closed"}}))
             })
             .collect()
     }
@@ -1069,6 +1115,55 @@ fn mail_all(path: &std::path::Path) -> Result<Vec<Value>, Failure> {
 mod tests {
     use super::*;
     use chrono::{SecondsFormat, TimeDelta, Utc};
+
+    #[test]
+    fn delegation_count_does_not_claim_a_running_parent_is_blocked() {
+        let mut model = Model::new(
+            Config {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                state_dir: "/fixture".into(),
+                allowed_hosts: vec![],
+                allowed_origins: vec![],
+                owner_post: None,
+                reports_dir: None,
+                ui_tabs_dir: None,
+            },
+            Arc::new(Hub::new()),
+        );
+        model.delegated.insert("lead".into(), 2);
+        model.delegated.insert("chatgpt:review".into(), 1);
+        model.docs.get_mut("streams").unwrap().value = json!({"review":{"state":"working"}});
+        let reg = json!({"kind":"agy","status":"running"});
+        model
+            .holder_evidence
+            .insert("lead".into(), json!({"state":"running"}));
+        let running = model
+            .agent_with_record("lead", None, Some(&reg), None)
+            .unwrap();
+        assert_eq!(running["active_detached_jobs"], 2);
+        assert!(running["wait_reason"].is_null());
+        assert_eq!(running["waiting_on_job"], false);
+        model
+            .holder_evidence
+            .insert("lead".into(), json!({"state":"idle"}));
+        let idle = model
+            .agent_with_record("lead", None, Some(&reg), None)
+            .unwrap();
+        assert_eq!(idle["wait_reason"], "2 active detached jobs");
+        assert_eq!(idle["waiting_on_job"], true);
+        model
+            .wait_reasons
+            .insert("lead".into(), "waiting for quota".into());
+        let quota = model
+            .agent_with_record("lead", None, Some(&reg), None)
+            .unwrap();
+        assert_eq!(quota["wait_reason"], "waiting for quota");
+        assert_eq!(quota["active_detached_jobs"], 2);
+        let stream = &model.stream_rows()[0];
+        assert_eq!(stream["active_detached_jobs"], 1);
+        assert_eq!(stream["state"], "working");
+        assert!(stream["wait_reason"].is_null());
+    }
 
     #[test]
     fn source_staleness_allows_refresh_grace_and_preserves_errors() {

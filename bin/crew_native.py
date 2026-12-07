@@ -14,6 +14,7 @@ import select
 import shlex
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -25,6 +26,11 @@ from pathlib import Path
 
 signal.signal(signal.SIGCHLD, signal.SIG_DFL)
 LIMIT = 4 * 1024 * 1024
+CODEX_USAGE_TAIL = 2 * LIMIT
+CODEX_USAGE_FIELDS = ("input_tokens", "cached_input_tokens", "output_tokens",
+                      "reasoning_output_tokens", "total_tokens")
+CLAUDE_USAGE_FIELDS = ("input_tokens", "output_tokens", "cache_read_input_tokens",
+                       "cache_creation_input_tokens")
 WAKE = "[crew] mail waiting: run crew inbox"
 
 CODEX_AUTH_EXPIRED = "codex_auth_expired"
@@ -46,6 +52,10 @@ class NativeMethodRefused(RuntimeError):
     def __init__(self, method, diagnostic):
         super().__init__("native_method_refused:" + method)
         self.diagnostic = diagnostic
+
+
+class NativeStartupRefused(RuntimeError):
+    pass
 
 
 class CodexAuthExpired(RuntimeError):
@@ -91,6 +101,76 @@ def records(root):
                 raise RuntimeError("native_record_limit")
             answer.append((path, json.loads(raw)))
     return answer
+
+
+def bounded_usage(counters, fields, required):
+    if not isinstance(counters, dict) or not all(key in counters for key in required):
+        return None
+    usage = {key: counters[key] for key in fields if key in counters}
+    if all(type(value) is int and 0 <= value < 2**63 for value in usage.values()):
+        return usage
+    return None
+
+
+def codex_owned_rollout(root, native):
+    # The App Server reports its namespace's ~/.codex path. The receipt root
+    # uses the private bind source; those absolute paths need not share a prefix.
+    # The display journal already discovers the owned parent. For a short first
+    # turn before that discovery, locate the pinned CLI's filename in our root.
+    found = None
+    for index, path in enumerate(root.rglob("rollout-*.jsonl")):
+        if index >= 4096:
+            return None
+        if path.name.endswith("-" + native + ".jsonl"):
+            if found is not None:
+                return None
+            found = path
+    return found
+
+
+def codex_turn_usage(path, root, native, turn):
+    """Return whether the terminal record is visible, and its observed usage."""
+    if not path or not path.is_absolute() or not path.resolve().is_relative_to(root.resolve()):
+        return False, None
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            return False, None
+        header = stream.readline(LIMIT + 1)
+        if len(header) > LIMIT or not header.endswith(b"\n"):
+            return False, None
+        owner = json.loads(header)
+        identity = owner.get("payload", {})
+        if (owner.get("type") != "session_meta" or identity.get("id") != native
+                or not isinstance(identity.get("source"), str)):
+            return False, None
+        start = max(0, info.st_size - CODEX_USAGE_TAIL)
+        stream.seek(start)
+        # Drop the possibly split first row and any unflushed final row.
+        lines = stream.read(info.st_size - start).split(b"\n")
+    terminal = False
+    first = 1 if start else 0
+    for raw in reversed(lines[first:-1]):
+        if len(raw) > LIMIT:
+            return terminal, None
+        row = json.loads(raw)
+        payload = row.get("payload")
+        if not isinstance(payload, dict) or payload.get("turn_id") != turn:
+            continue
+        if row.get("type") == "event_msg":
+            if payload.get("type") in ("task_complete", "turn_aborted"):
+                terminal = True
+            elif terminal and payload.get("type") == "task_started":
+                break
+        elif terminal and row.get("type") == "token_usage_record":
+            if (payload.get("thread_id") != native or payload.get("session_id") != native
+                    or payload.get("root_turn_id") != turn):
+                continue
+            return True, bounded_usage(payload.get("turn_token_usage"), CODEX_USAGE_FIELDS,
+                                       ("input_tokens", "output_tokens", "total_tokens"))
+    return terminal, None
+
 
 class CodexRPC:
     def __init__(self, endpoint, receive):
@@ -185,6 +265,7 @@ class Bridge:
         if self.events_path.exists() and self.events_path.stat().st_size > 32 * 1024 * 1024:
             raise RuntimeError("native_event_limit")
         self.events = [json.loads(line) for line in self.events_path.read_text().splitlines()] if self.events_path.exists() else []
+        self.terminal_turns = {row["turn_id"] for row in self.events if row["kind"] == "turn"}
         self.seat_events_path = self.control / "seat-events.jsonl"
         if self.seat_events_path.exists() and self.seat_events_path.stat().st_size > 32 * 1024 * 1024:
             raise RuntimeError("native_seat_event_limit")
@@ -197,6 +278,7 @@ class Bridge:
         self.transport_error = None
         self.auth_expired = False
         self.claude_recycling = False
+        self.claude_launch_cwd = None
         if self.vendor not in ("codex", "claude"):
             raise RuntimeError("native_provider")
         from crew_seat import NativeSeat
@@ -210,19 +292,37 @@ class Bridge:
         self.seat = NativeSeat(self.control, "claude-api" if self.claude_api else self.vendor,
                                config["model"], claude_identity=self.claude_login[0] if self.claude_login else None)
         self.active_prompt = None
+        self.auth_path = self.control / "auth-state.json"
+        self.auth_state = json.loads(self.auth_path.read_text()) if self.auth_path.exists() else None
+        if self.auth_state is not None and (
+                (self.native_id and self.auth_state.get("native_id") != self.native_id)
+                or self.auth_state.get("generation") != config["generation"]
+                or self.auth_state.get("provider") != self.vendor):
+            raise RuntimeError("native_auth_binding")
         executable = Path(config["runtime"])
-        if not executable.is_absolute() or hashlib.sha256(executable.read_bytes()).hexdigest() != config["runtime_sha256"]:
-            raise RuntimeError("native_runtime_changed")
+        try:
+            runtime_matches = executable.is_absolute() and hashlib.sha256(executable.read_bytes()).hexdigest() == config["runtime_sha256"]
+        except FileNotFoundError as error:
+            raise NativeStartupRefused("native_runtime_missing") from error
+        except OSError as error:
+            raise NativeStartupRefused("native_runtime_unreadable") from error
+        if not runtime_matches:
+            raise NativeStartupRefused("native_runtime_changed")
         output_path = Path(__file__).resolve().with_name("crew_output.py")
         if hashlib.sha256(output_path.read_bytes()).hexdigest() != config["output_sha256"]:
             raise RuntimeError("native_output_changed")
         loader = importlib.util.spec_from_file_location("crew_native_output", output_path)
         self.output = importlib.util.module_from_spec(loader)
         loader.loader.exec_module(self.output)
-        version = subprocess.check_output([str(executable), "--version"], timeout=8, text=True)
+        try:
+            version = subprocess.check_output([str(executable), "--version"], timeout=8, text=True)
+        except FileNotFoundError as error:
+            raise NativeStartupRefused("native_runtime_missing") from error
+        except (OSError, subprocess.SubprocessError, UnicodeError) as error:
+            raise NativeStartupRefused("native_version") from error
         pin = "0.171.0" if self.vendor == "codex" else "2.1.330"
         if pin not in version:
-            raise RuntimeError("native_version")
+            raise NativeStartupRefused("native_version")
         if config["included"] and any(os.environ.get(name) for name in
                 ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")):
             raise RuntimeError("included_plan_required")
@@ -231,6 +331,8 @@ class Bridge:
                 self.start_codex()
             else:
                 self.start_claude()
+            if self.auth_state is not None and self.auth_state["native_id"] != self.native_id:
+                raise RuntimeError("native_auth_binding")
             self.view = self.output.Journal(self.root,self.control,self.vendor,self.native_id,self.event)
             self.view.discover(force=True)
             self.seat.deliver(tuple(self.seat_events), self.native_id)
@@ -259,6 +361,15 @@ class Bridge:
                 out.flush()
                 os.fsync(out.fileno())
             journal.append(value)
+            if kind == "turn":
+                turn = fields["turn_id"]
+                self.terminal_turns.add(turn)
+                for key in [key for key, call in self.pending.items() if call["turn_id"] == turn]:
+                    call = self.pending.pop(key)
+                    call["result"] = {"isError": True, "text": "Crew pull refused: native turn ended."}
+                    call["done"].set()
+                for key in [key for key, owner in self.codex_mcp_calls.items() if owner == turn]:
+                    self.codex_mcp_calls.pop(key)
 
     def raw(self, value):
         # This bounded display lane never holds the input lease or proves a receipt.
@@ -376,6 +487,26 @@ class Bridge:
         self.rpc.request("thread/turns/list", {"threadId": self.native_id, "itemsView": "full", "limit": 20})
         self.readback_verified = True
 
+    def read_codex_usage(self, turn):
+        # Codex can publish turn/completed just before flushing its rollout.
+        until = time.monotonic() + 0.5
+        while True:
+            with contextlib.suppress(OSError, ValueError, AttributeError, RecursionError):
+                view = getattr(self, "view", None)
+                if self.forked or (view is not None and view.forked):
+                    return None
+                # Do not force Journal.discover while holding the bridge lock:
+                # its alarm callback can acquire that lock from another thread.
+                path = view.parent if view is not None else None
+                if path is None or not path.is_file():
+                    path = codex_owned_rollout(self.root, self.native_id)
+                ready, usage = codex_turn_usage(path, self.root, self.native_id, turn)
+                if ready:
+                    return usage
+            if time.monotonic() >= until:
+                return None
+            time.sleep(.05)
+
     def codex_event(self, value):
         method, params = value.get("method"), value.get("params", {})
         item = params.get("item") or {}
@@ -399,8 +530,11 @@ class Bridge:
         elif method == "turn/completed" and params.get("threadId") == self.native_id:
             turn = params["turn"]
             with self.lock:
+                owned = self.active and turn["id"] == self.active_turn
                 status = "interrupted" if self.interrupted or self.ending else turn.get("status","unknown")
-                self.event("turn", turn_id=turn["id"], status=status,native_status=turn.get("status"))
+                usage = self.read_codex_usage(turn["id"])
+                self.event("turn", turn_id=turn["id"], status=status, native_status=turn.get("status"),
+                           **({"usage": usage} if usage is not None else {}))
                 if (self.config["included"] and status == "failed" and turn["id"] == self.active_turn
                         and codex_auth_expired(turn.get("error"), turn=True)):
                     self.auth_expired = True
@@ -409,6 +543,10 @@ class Bridge:
                 self.active_prompt = None
                 self.interrupted = False
                 self.seat.observe({"type": "turn.failed", "error": turn.get("error")})
+                # The pinned refresh-token exit already has a durable Core
+                # notice. Other terminal authorization refusals use this lane.
+                if owned and not self.auth_expired:
+                    self.record_auth(turn["id"], status)
                 self.seat.finish(self.native_id, turn["id"], status, self.event)
         elif (method in ("thread/tokenUsage/updated", "error") and params.get("threadId") == self.native_id):
             with self.lock:
@@ -417,11 +555,12 @@ class Bridge:
                         self.seat.observe({"type": "error", "error": params.get("error")})
                     elif method == "thread/tokenUsage/updated":
                         self.seat.observe(value)
-        elif method == "item/started" and item.get("type") == "mcpToolCall":
-            if (params.get("threadId") == self.native_id and params.get("turnId") == self.active_turn
-                    and item.get("server") == "crew_fixture" and item.get("tool") == "inbox"
-                    and item.get("arguments") == {}):
-                with self.lock:
+        elif (method == "item/started" and item.get("type") == "mcpToolCall"
+                and params.get("threadId") == self.native_id
+                and item.get("server") == "crew_fixture" and item.get("tool") == "inbox"
+                and item.get("arguments") == {}):
+            with self.lock:
+                if self.active and params.get("turnId") == self.active_turn:
                     self.codex_mcp_calls[item["id"]] = params["turnId"]
         elif method == "item/tool/call" and "id" in value:
             # Historical threads can still advertise their old dynamic declaration.
@@ -492,7 +631,40 @@ class Bridge:
         with contextlib.suppress(ProcessLookupError):
             self.native.terminate()
 
+    def record_auth(self, boundary, status):
+        """Persist availability independently of receipt and process lifetime."""
+        failure = self.seat.diagnostic
+        previous = getattr(self, "auth_state", None)
+        if failure and failure.auth_reason and status != "completed":
+            identity = list(self.claude_login[0]) if self.claude_login else None
+            if previous and previous.get("state") == "failed":
+                if previous.get("credential_identity") == identity:
+                    return
+                # A replacement credential was also refused. Keep the episode
+                # ID so the lead receives one notice, but fence the new login.
+                state = dict(previous, credential_identity=identity,
+                             reason=failure.auth_reason or "provider_authentication_failed")
+            else:
+                state = {"native_id": self.native_id, "generation": self.config["generation"],
+                     "provider": self.vendor, "boundary": boundary, "state": "failed",
+                     "reason": failure.auth_reason or "provider_authentication_failed",
+                     "at_ms": int(time.time() * 1000),
+                     "credential_identity": identity}
+        elif status == "completed" and previous and previous.get("state") == "failed":
+            state = dict(previous, state="recovered", recovered_at_ms=int(time.time() * 1000))
+        else:
+            return
+        atomic(self.auth_path, state)
+        self.auth_state = state
+
+    def auth_blocked(self):
+        previous = getattr(self, "auth_state", None)
+        return bool(previous and previous.get("state") == "failed" and
+                    (not self.claude_login or
+                     previous.get("credential_identity") == list(self.claude_login[0])))
+
     def finish_claude(self, boundary, status):
+        self.record_auth(boundary, status)
         failure = self.seat.finish(self.native_id, boundary, status, self.event)
         if not (failure and self.config["included"]):
             return
@@ -525,20 +697,38 @@ class Bridge:
                 # The native record remains the receipt source; this is runtime metadata only.
                 if value.get("type") == "system" and value.get("subtype") == "init":
                     with self.lock:
+                        first = self.effective is None
+                        cwd = value.get("cwd")
+                        # Claude emits init for later turns with its current shell cwd.
+                        # Only the first verified init attests the pinned launch cwd.
+                        if not first:
+                            cwd = self.claude_launch_cwd if isinstance(cwd, str) and os.path.isabs(cwd) else None
                         self.effective = {"provider": "claude", "model": value.get("model"),
-                            "mode": value.get("permissionMode"), "cwd": value.get("cwd"),
+                            "mode": value.get("permissionMode"), "cwd": cwd,
                             "native_id": value.get("session_id")}
                         self.api_key_source = value.get("apiKeySource")
-                    if not self.verified():
-                        self.event("settings_refused", reason="effective_mode")
+                        if not self.verified():
+                            self.event("settings_refused", reason="effective_mode")
+                        elif first:
+                            self.claude_launch_cwd = cwd
                 elif value.get("session_id") == self.native_id and not value.get("parent_tool_use_id"):
                     with self.lock:
                         if self.active:
                             self.seat.observe(value)
+                            # A structured API error assistant message can be
+                            # the last provider record even without a result
+                            # or EOF. It proves refusal, not receipt completion.
+                            if (value.get("type") == "assistant"
+                                    and (value.get("error") or value.get("isApiErrorMessage") is True)
+                                    and self.seat.diagnostic and self.seat.diagnostic.auth_reason
+                                    and (boundary := self.active_turn or self.active_prompt)):
+                                self.record_auth(boundary, "failed")
                         if value.get("type") == "result":
                             turn, boundary = self.active_turn, self.active_turn or self.active_prompt
                             status = "interrupted" if self.interrupted or self.ending else (
                                 "failed" if value.get("is_error") or value.get("subtype") != "success" else "completed")
+                            if self.seat.diagnostic and self.seat.diagnostic.auth_reason:
+                                status = "failed"
                             if self.claude_api and boundary:
                                 from crew_seat import claude_api_usage
                                 usage = claude_api_usage(value, self.config["model"])
@@ -549,7 +739,13 @@ class Bridge:
                             self.active_prompt = None
                             self.interrupted = False
                             if turn:
-                                self.event("turn", turn_id=turn, status=status,native_status=value.get("subtype"))
+                                # A receipt-bound native turn can carry the same
+                                # result counters as the API route, without cost
+                                # estimates or copying the result's text.
+                                usage = None if self.claude_api else bounded_usage(
+                                    value.get("usage"), CLAUDE_USAGE_FIELDS, ("input_tokens", "output_tokens"))
+                                self.event("turn", turn_id=turn, status=status, native_status=value.get("subtype"),
+                                           **({"usage": usage} if usage is not None else {}))
                             if boundary:
                                 self.finish_claude(boundary, status)
                 elif value.get("type") == "control_request":
@@ -578,16 +774,43 @@ class Bridge:
             try:
                 raw = stream.readline(LIMIT + 1)
                 query = json.loads(raw)
+                if len(raw) <= LIMIT and query == {"op": "peer"}:
+                    # Initialization proves only the infrastructure process, not
+                    # a native caller or receipt. A worker may park before its
+                    # first inbox call, and Claude may replace its stdio worker.
+                    try:
+                        peer = self.native_mcp_peer(connection)
+                    except (OSError, RuntimeError, ValueError, IndexError):
+                        peer = None
+                    if peer:
+                        with self.lock:
+                            self.mcp_peer = peer
+                    stream.write(encoded({"registered": peer is not None}))
+                    stream.flush()
+                    return
                 if len(raw) > LIMIT or query.get("name") != "inbox" or query.get("arguments") != {}:
                     raise RuntimeError("native_caller_binding")
+                with self.lock:
+                    prompt = self.active_prompt
                 call_id, turn_id = (self.bind_codex_mcp(query) if self.vendor == "codex"
                                     else self.bind_claude_mcp(query))
-                peer = self.codex_mcp_peer(connection) if self.vendor == "codex" else None
+                if self.vendor == "codex":
+                    peer = self.native_mcp_peer(connection)
+                else:
+                    # Claude's receipt authority remains its transcript binding.
+                    # A missing infrastructure witness must block retirement,
+                    # not turn a valid inbox call into an uncertain receipt.
+                    try:
+                        peer = self.native_mcp_peer(connection)
+                    except (OSError, RuntimeError, ValueError, IndexError):
+                        peer = None
                 slot = {"provider_id": call_id, "turn_id": turn_id,
                         "done": threading.Event(), "result": None}
                 with self.lock:
-                    if (not self.verified() or self.ending or call_id in self.pending or call_id in self.sent
-                            or self.vendor == "codex" and (not self.active or turn_id != self.active_turn)):
+                    if (not self.verified() or self.ending or self.seat.handoff_ready
+                            or not self.active or prompt != self.active_prompt or turn_id in self.terminal_turns
+                            or call_id in self.pending or call_id in self.sent
+                            or self.vendor == "codex" and turn_id != self.active_turn):
                         raise RuntimeError("native_caller_binding")
                     self.active_turn = slot["turn_id"]
                     self.pending[call_id] = slot
@@ -603,13 +826,14 @@ class Bridge:
                     stream.write(encoded({"isError": True, "text": "Crew pull refused: caller binding."}))
                     stream.flush()
 
-    def codex_mcp_peer(self, connection):
+    def native_mcp_peer(self, connection):
         pid, uid, _ = struct.unpack("3i", connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
         fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
         expected = [b"/usr/bin/python3", os.fsencode(Path(__file__).resolve()), b"mcp",
                     os.fsencode(self.control / "inbox.sock")]
         argv = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
-        if uid != os.getuid() or int(fields[1]) != self.native.pid or argv != expected + [b""]:
+        if (uid != os.getuid() or self.native is None or int(fields[1]) != self.native.pid
+                or argv != expected + [b""]):
             raise RuntimeError("native_mcp_peer")
         return {"pid": pid, "start": fields[19]}
 
@@ -670,10 +894,16 @@ class Bridge:
 
     def bind_claude_mcp(self, query):
         call_id = query.get("tool_use_id")
+        if not isinstance(call_id, str) or not call_id:
+            raise RuntimeError("native_caller_binding")
         end = time.monotonic() + 8
         found = []
         while time.monotonic() < end:
-            found = [(path, row, block) for path, row in records(self.root)
+            inventory = records(self.root)
+            # API request diagnostics can echo the same block. Only assistant
+            # rows own tool calls. Count those across the entire native inventory.
+            found = [(path, row, block) for path, row in inventory
+                if row.get("type") == "assistant"
                 for block in row.get("message", {}).get("content", [])
                 if isinstance(block, dict) and block.get("type") == "tool_use" and block.get("id") == call_id]
             if found:
@@ -685,7 +915,7 @@ class Bridge:
         if (row.get("sessionId") != self.native_id or row.get("isSidechain") is not False
                 or block.get("name") != "mcp__crew_fixture__inbox"):
             raise RuntimeError("native_caller_binding")
-        chain = {item["uuid"]: item for source, item in records(self.root) if source == path and item.get("uuid")}
+        chain = {item["uuid"]: item for source, item in inventory if source == path and item.get("uuid")}
         ancestor, seen = row, set()
         while not ancestor.get("promptId"):
             if ancestor.get("uuid") in seen:
@@ -720,9 +950,11 @@ class Bridge:
                     "runtime_instance": self.runtime_instance, "runtime_alive": code is None,
                     "provider_ready": ready, "phase": phase, "progress_seq": len(self.events)}
 
-    def reply_tool(self, call, payload, empty=False):
-        provider_id = call["provider_id"]
+    def reply_tool(self, provider_id, payload, empty=False):
         with self.lock:
+            call = self.pending.get(provider_id)
+            if not call or not self.verified():
+                return {"outcome": "refused", "reason": "native_caller_binding"}
             if len(self.sent) >= 100_000:
                 self.transport_error = "native_delivery_limit"
                 return {"outcome":"refused","reason":self.transport_error}
@@ -731,12 +963,10 @@ class Bridge:
             self.sent[provider_id] = {"state": "attempted",
                 "sha256": hashlib.sha256(encoded(payload)).hexdigest()}
             atomic(self.journal_path, self.sent)
-        envelope = {"empty": True} if empty else {"crew_mail": payload}
-        envelope["seat"] = self.seat.metadata()
-        text = json.dumps(envelope, ensure_ascii=False)
-        call["result"] = {"isError": False, "text": text}
-        call["done"].set()
-        with self.lock:
+            envelope = {"empty": True} if empty else {"crew_mail": payload}
+            envelope["seat"] = self.seat.metadata()
+            call["result"] = {"isError": False, "text": json.dumps(envelope, ensure_ascii=False)}
+            call["done"].set()
             self.pending.pop(provider_id, None)
             self.codex_mcp_calls.pop(provider_id, None)
         return {"outcome": "effect_recorded"}
@@ -780,23 +1010,23 @@ class Bridge:
             return self.readback()
         if op == "pending_calls":
             with self.lock:
+                if self.seat.handoff_ready:
+                    return {"outcome": "calls", "calls": []}
                 return {"outcome": "calls", "calls": [{"provider_id": key, "turn_id": value["turn_id"]}
                     for key, value in self.pending.items() if key not in self.sent]}
         if op == "prepare_pull":
             if self.vendor == "codex" and not self.readback_verified:
                 self.verify_codex_readback()
             with self.lock:
+                if self.seat.handoff_ready:
+                    return {"outcome": "refused", "reason": "native_handoff_ready"}
                 call = next((value for key, value in self.pending.items() if key not in self.sent), None)
             if not call or not self.verified():
                 return {"outcome": "refused", "reason": "native_unverified"}
             return {"outcome": "native_call", "native_id": self.native_id, "provider": self.vendor,
                     "provider_id": call["provider_id"], "turn_id": call["turn_id"], "effective": self.effective}
         if op in ("payload", "empty"):
-            with self.lock:
-                call = self.pending.get(query.get("provider_id"))
-            if not call or not self.verified():
-                return {"outcome": "refused", "reason": "native_caller_binding"}
-            return self.reply_tool(call, query.get("payload"), empty=op == "empty")
+            return self.reply_tool(query.get("provider_id"), query.get("payload"), empty=op == "empty")
         if op == "wake":
             if query.get("text") != WAKE:
                 raise RuntimeError("wake_payload")
@@ -826,7 +1056,11 @@ class Bridge:
                     if expires - time.time_ns() // 1_000_000 <= INPUT_MARGIN_MS:
                         return {"outcome": "refused", "reason": "native_busy",
                                 "input_reason": "claude_login_expiring"}
+                if self.auth_blocked():
+                    return {"outcome": "refused", "reason": "native_busy", "input_reason": "native_auth_failed"}
                 seat = getattr(self, "seat", None)
+                if seat and seat.handoff_ready:
+                    return {"outcome": "refused", "reason": "native_busy", "input_reason": "native_handoff_ready"}
                 if seat and (until := seat.until()) > time.time():
                     # Core already handles busy as a known pre-input refusal.
                     return {"outcome": "refused", "reason": "native_busy",
@@ -850,6 +1084,7 @@ class Bridge:
                             return CODEX_AUTH_REFUSAL
                         self.seat.observe({"type": "error", "error": error.diagnostic})
                         if self.seat.delay is not None:
+                            self.record_auth(fence["prompt_uuid"], "failed")
                             self.seat.finish(self.native_id, fence["prompt_uuid"], "failed", self.event)
                             self.active = False
                             self.active_prompt = None
@@ -906,11 +1141,23 @@ class Bridge:
             self.server.close()
 
 def mcp(path):
+    registered = False
     for raw in sys.stdin.buffer:
         query = json.loads(raw)
         if "id" not in query:
             continue
         method = query.get("method")
+        if method in ("initialize", "tools/list") and not registered:
+            # Best-effort process witness for Core's retirement gate. This has
+            # no mail effects and does not authorize any subsequent tool call.
+            with contextlib.suppress(OSError, ValueError):
+                with socket.socket(socket.AF_UNIX) as connection:
+                    connection.settimeout(1)
+                    connection.connect(path)
+                    with connection.makefile("rwb") as stream:
+                        stream.write(encoded({"op": "peer"}))
+                        stream.flush()
+                        registered = json.loads(stream.readline(LIMIT + 1)).get("registered") is True
         if method == "initialize":
             result = {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}},
                       "serverInfo": {"name": "crew", "version": "1"}}
@@ -987,6 +1234,10 @@ def main():
     try:
         try:
             bridge = Bridge(config)
+        except NativeStartupRefused as error:
+            sys.stdout.buffer.write(encoded({"outcome": "startup_refused", "reason": str(error)}))
+            sys.stdout.buffer.flush()
+            return
         except CodexAuthExpired:
             sys.stdout.buffer.write(encoded(CODEX_AUTH_REFUSAL))
             sys.stdout.buffer.flush()

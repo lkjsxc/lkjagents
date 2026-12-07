@@ -17,15 +17,15 @@ ROUTES = {
         "family": "google", "command_prefix": ["crew", "gemini", "ask", "--app", "studio", "--model", "neon"],
     },
     "gemini-web": {
-        "family": "google", "command_prefix": ["crew", "gemini", "ask", "--app", "web", "--model", "neon"],
+        "family": "google", "command_prefix": ["crew", "gemini", "ask", "--app", "task", "--model", "neon"],
     },
 }
 COUNCIL = ("gemini-web", "claude-opus", "codex-sol")
 MERGER = "claude-opus"
 JOBS = {
     "review": ("codex-sol", "claude-opus"),
-    "design-options": ("gemini-studio", "gemini-web", "claude-opus"),
-    "long-reading": ("gemini-studio", "gemini-web"),
+    "design-options": ("gemini-web", "gemini-studio", "claude-opus"),
+    "long-reading": ("gemini-web", "gemini-studio"),
 }
 AUTHOR_FAMILIES = ("anthropic", "google", "openai", "mistral", "xai", "other")
 MAX_QUESTION = 4 * 1024

@@ -21,22 +21,25 @@ const CLOSED_MAX = 20;
 /** What is stored, as far as it can still be opened (a kind that no longer exists is dropped). */
 export function parseClosed(value: unknown): ClosedTab[] {
   if (!Array.isArray(value)) return [];
-  return value
-    .filter((c): c is ClosedTab => {
-      const x = c as Partial<ClosedTab> | null;
-      return (
-        typeof x === 'object' &&
-        x !== null &&
-        typeof x.kind === 'string' &&
-        Boolean(viewOf(x.kind)) &&
-        typeof x.state === 'object' &&
-        x.state !== null &&
-        typeof x.pane === 'string' &&
-        Number.isInteger(x.index) &&
-        (x.index ?? -1) >= 0
-      );
-    })
-    .slice(-CLOSED_MAX);
+  const list: ClosedTab[] = [];
+  for (const c of value) {
+    const x = c as Partial<ClosedTab> | null;
+    if (
+      typeof x !== 'object' ||
+      x === null ||
+      typeof x.kind !== 'string' ||
+      typeof x.state !== 'object' ||
+      x.state === null ||
+      typeof x.pane !== 'string' ||
+      !Number.isInteger(x.index) ||
+      (x.index ?? -1) < 0
+    ) continue;
+    const kind = x.kind === 'post' ? 'timeline' : x.kind;
+    if (!viewOf(kind)) continue;
+    const state = x.kind === 'post' ? { route: { page: 'timeline', parts: [], params: new URLSearchParams() } } : x.state;
+    list.push({ kind, state, pane: x.pane, index: x.index as number });
+  }
+  return list.slice(-CLOSED_MAX);
 }
 
 /** The closed tabs of workspace `space`, read from storage on every call. */

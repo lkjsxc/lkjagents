@@ -1,7 +1,19 @@
-# lkjagents architecture
+# How a message moves through crew
 
-`crates/crew` defines the CLI. `crates/core` owns command admission, timers, mail routing and native-session orchestration; `crates/store` is the durable SQLite kernel. `crates/session` provides process and receipt boundaries. `crates/records` and `crates/observe` read and project records. `crates/web` serves the optional local UI, built from `web/` using TypeScript. Provider adapters in `bin/` and `browser/` are separate processes.
+1. `crew send` admits local mail to the SQLite store in the selected state directory. The sender can retry with the same ID and payload to identify a send that already committed.
+2. For a manually operated recipient, `crew inbox` reserves unread mail, writes it to the terminal and records the read after the output flushes. A later invocation can show confirmed reads with `--all`. If output was interrupted, the claim stays fenced. `crew inbox RECIPIENT --fenced` explicitly retries eligible unconfirmed local output and can repeat a prior flush.
+3. For a native worker, Core manages wake attempts and tracks receipt evidence from the addressed session and turn. Sending, reading and completing work are separate records. Core and native sessions have independent lifetimes.
 
-A new command is not proof that a provider performed the requested effect. Admission, effect attempts, receipts and completion are separate durable transitions. An uncertain delivery remains fenced until positive evidence resolves it. Native sessions and Core have independent lifetimes. UI reads use bounded pages and a multiplexed event stream.
+The [provider-free example](setup.md) exercises the first two steps.
 
-This snapshot contains no private operational state, deployment history, live credentials or provider sessions. The source is published as a single isolated release commit.
+## Source map
+
+| Component | Responsibility |
+| --- | --- |
+| [CLI](../crates/crew/src/main.rs) | Parse commands, select private state, submit requests and print inbox output. |
+| [Core daemon](../crates/core/src/daemon.rs) | Own the Unix control socket, apply configuration and drive scheduling and recovery. |
+| [Store](../crates/store/src) | Commit durable mail, inbox claims, queue and lifecycle state in SQLite. |
+| [Sessions](../crates/session/src) and [launcher](../crates/core/src/launch.rs) | Manage native processes and their receipt boundaries. |
+| [Records](../crates/records/src) and [observers](../crates/observe/src) | Read runtime records and project bounded views of crew activity. |
+| [Web server](../crates/web/src) and [web client](../web) | Serve the optional local UI and its event stream. |
+| [Command adapters](../bin) and [browser adapters](../browser) | Integrate configured providers in separate processes. |

@@ -167,7 +167,8 @@ class CouncilTests(unittest.TestCase):
         self.fitness.write_text(json.dumps(report))
         result = self.run_crew("route", "long-reading")
         self.assertEqual((result["fitness"]["status"], result["basis"], result["recommendation"]["id"]),
-                         ("sparse", "charter", "gemini-studio"))
+                         ("sparse", "charter", "gemini-web"))
+        self.assertIn("task", result["recommendation"]["command_prefix"])
         self.fitness.write_text("{ broken json")
         result = self.run_crew("route", "long-reading")
         self.assertEqual((result["fitness"]["status"], result["basis"]), ("invalid", "charter"))
@@ -202,6 +203,13 @@ def capture(cwd, runtime=None):
         # Both imported maintenance and direct CLI refresh use this fake. Never
         # append after the entry point: that would run the real capture first.
         usage.write_text(source.replace(entry, fixture + "\n" + entry))
+        runtime = bin_dir / "browser_runtime.py"
+        runtime.write_text(runtime.read_text() + '''
+@contextmanager
+def automation_extension(*, writer=False):
+    assert writer
+    yield {"FIXTURE_EXTENSION_OWNER": "ready"}
+''')
         common = '''
 import json
 import time
@@ -267,9 +275,10 @@ else:
 from provider_meta import REQUEST
 
 class BrowserTab:
-    def __init__(self, *, front, browser, client, studio, keep_active, instance):
+    def __init__(self, *, front, browser, client, studio, keep_active, instance, env):
         assert not front and not studio and browser == "local-extension" and client == "crew-gemini"
         assert keep_active and instance is None
+        assert env == {"FIXTURE_EXTENSION_OWNER": "ready"}
         self.url = "https://gemini.google.com/app/fixture"
         self.process = self
         self.preserved = False
@@ -294,9 +303,9 @@ class BrowserTab:
 
     def browser(self, js, timeout):
         marker = "const task = "
-        if marker in js:
+        if marker in js and "remy-goal-status-footer/status-done" not in js:
             task, _ = json.JSONDecoder().raw_decode(js.split(marker, 1)[1])
-            assert task["exact"] and task["model"] == "neon"
+            assert task["exact"] and task["model"] == "neon" and task["task_mode"]
             envelope = task["prompt"]
             packet = envelope.removesuffix(" " + REQUEST)
             assert envelope == packet + " " + REQUEST and "\\n" not in envelope
@@ -315,14 +324,15 @@ class BrowserTab:
                 assert 'await editor.fill(task.prompt,' in js
                 assert 'document.execCommand("insertText", false, prompt)' in js
                 self.envelope = envelope
-                return {"state": "prepared", "url": self.url}
+                return {"state": "prepared", "url": self.url, "route": {
+                    "mode": "task", "active_model": "neon", "thinking_level": "Deeper analysis"}}
             assert task["url"] == self.url and envelope == self.envelope
             assert 'page.url() === task.url && (await activeModel())?.model === task.model' in js
             assert '(!task.exact || await composerMatches(task.prompt))' in js
             assert self.preserved
             self.answer = submit("gemini-web", envelope.encode())
             return {"state": "clicked"}
-        assert "const exact = true" in js and "const owned = true" in js
+        assert "remy-goal-status-footer/status-done" in js
         meta = providers / "gemini-web.observed"
         observed = json.loads(meta.read_text()) if meta.exists() else {}
         return {"state": "readable", "answer": self.answer.decode(), **observed}
@@ -423,7 +433,7 @@ class BrowserTab:
         self.assertIn(observation, message["text"])
         self.assertTrue(message["id"].startswith("meta:"))
         metadata, = self.core.sql("SELECT metadata FROM events WHERE kind='meta'")
-        self.assertTrue(json.loads(metadata[0])["key"].startswith("provider-meta:gemini:web:"))
+        self.assertTrue(json.loads(metadata[0])["key"].startswith("provider-meta:gemini:task:"))
 
     def test_resume_only_dispatches_eligible_unattempted_routes(self):
         replies = self.mock_providers()

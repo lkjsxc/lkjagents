@@ -26,7 +26,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-pub use store_view::StoreObserver;
+pub use store_view::{LockWait, LockWaits, StoreObserver};
 pub struct FixtureObserver {
     model: Mutex<Model>,
     hub: Arc<Hub>,

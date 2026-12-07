@@ -63,12 +63,12 @@ pub(super) fn decision(c: &Connection, ms: i64) -> Result<Value> {
 
 pub(super) fn spawn_model(
     c: &Connection,
+    spawn: &Value,
     explicit: Option<&str>,
-    sample_sha256: &Value,
     ms: i64,
-) -> Result<(String, Value)> {
+) -> Result<Value> {
     let sample = meta(c, SAMPLE, Value::Null)?;
-    if sample_sha256 != &hash(&sample.to_string()) {
+    if spawn["claude_sample_sha256"] != hash(&sample.to_string()) {
         return Err("claude_usage_required".into());
     }
     let limits = limits(c)?;
@@ -78,18 +78,21 @@ pub(super) fn spawn_model(
         &meta(c, "claude-usage-refresh", Value::Null)?,
         ms,
     );
-    let selected = if explicit == Some(claude_policy::SONNET) {
-        if claude_policy::native_block(
+    if let Some(model) = explicit
+        && let Some(block) = claude_policy::native_block(
             &sample,
             &limits,
-            claude_policy::SONNET,
+            model,
             policy["refresh_failed"] == true,
             ms,
         )
-        .is_some()
-        {
-            return Err("claude_admission_held".into());
-        }
+    {
+        let message = format!("Claude subscription model {model} cannot start. {block}.");
+        crate::native_lifecycle::spawn_notice(c, spawn, &message, ms)?;
+        return Ok(json!({"outcome":"refused","reason":"claude_admission_held",
+            "model":model,"message":message,"spawn_request":spawn["spawn_request"]}));
+    }
+    let selected = if explicit == Some(claude_policy::SONNET) {
         claude_policy::SONNET
     } else {
         let governed = policy["model"]
@@ -97,30 +100,45 @@ pub(super) fn spawn_model(
             .ok_or_else(|| Error::from("claude_admission_held"))?;
         explicit.unwrap_or(governed)
     };
-    Ok((selected.into(), policy))
+    Ok(json!({"outcome":"claude_spawn_ready","model":selected,"policy":policy}))
+}
+
+// The trigger has yet to be routed to a successor for its own usage read.
+// Only an observed exhaustion or provider limit can block retirement here.
+pub(super) fn park_model_blocked(c: &Connection, model: &str, ms: i64) -> Result<bool> {
+    Ok(
+        claude_policy::outage_block(&meta(c, SAMPLE, Value::Null)?, &limits(c)?, model, ms)
+            .is_some(),
+    )
 }
 
 /// Refuse before writing the launch brief. Core applies the same policy again
 /// in the transaction that admits the spawn.
-pub fn preflight_claude_spawn(
-    state: &std::path::Path,
-    name: &str,
-    sample_sha256: &Value,
-) -> Result<()> {
-    let store =
-        crew_store::Store::read(state).map_err(|_| Error::from("claude_usage_core_required"))?;
-    let tx = store.connection.unchecked_transaction()?;
-    let policy = meta(&tx, &crew_store::model_policy::key(name), Value::Null)?;
+pub(super) fn preflight_claude_spawn(
+    c: &Connection,
+    id: &str,
+    body: &Value,
+    ms: i64,
+) -> Result<Value> {
+    let name = text(body, "name")?;
+    let parent = text(body, "parent")?;
+    crate::commands::name(name)?;
+    crate::commands::name(parent)?;
+    let request = text(body, "spawn_request")?;
+    if id.strip_prefix("preflight:") != Some(request)
+        || request.strip_prefix("spawn:").is_none_or(str::is_empty)
+    {
+        return Err("spawn_request".into());
+    }
+    if !open(c)? {
+        return Err("claude_admission_held".into());
+    }
+    let policy = meta(c, &crew_store::model_policy::key(name), Value::Null)?;
     let explicit = crate::commands::native_policy_model(&policy, "claude")?;
-    spawn_model(
-        &tx,
-        explicit
-            .filter(|(backend, _)| *backend == "claude")
-            .map(|(_, model)| model),
-        sample_sha256,
-        crew_store::clock::Clock::System.now_ms(),
-    )?;
-    Ok(())
+    if explicit.is_some_and(|(backend, _)| backend != "claude") {
+        return Err("spawn_model_policy_changed".into());
+    }
+    spawn_model(c, body, explicit.map(|(_, model)| model), ms)
 }
 fn permit(c: &Connection, row: &Value, native: &str, model: &str, ms: i64) -> Result<bool> {
     if row["native_id"] != native || row["model"] != model {
@@ -145,7 +163,9 @@ fn permit(c: &Connection, row: &Value, native: &str, model: &str, ms: i64) -> Re
     )
 }
 /// Payload release belongs to the already admitted turn. Do not replace its
-/// exact mail with another queued item or re-admit a second task on that call.
+/// exact actionable mail with another queued item. A parked successor's
+/// bootstrap is context for its exact triggering mail, not another task;
+/// refresh::RefreshGate binds it to that mail's admission.
 pub(super) fn body_claimed(c: &Connection, mail: &str, native: &str, model: &str) -> Result<bool> {
     let row = meta(c, &key(mail, native), Value::Null)?;
     Ok(row["stage"] == "claimed"
@@ -175,9 +195,10 @@ pub(super) fn ready(
 pub(super) fn targets(c: &Connection, ms: i64) -> Result<Vec<Value>> {
     let mut q = c.prepare(
         "SELECT m.id,s.native_id,json_extract(s.spec,'$.model') FROM mail m
-         JOIN sessions s ON s.recipient=m.recipient AND s.state='running'
+         JOIN mail_routes r ON r.recipient=m.recipient
+         JOIN sessions s ON s.native_id=r.native_id AND s.endpoint=r.endpoint AND s.state='running'
          LEFT JOIN task_policy t ON t.id=m.task_id
-         LEFT JOIN wakes w ON w.id='wake:'||m.id
+         LEFT JOIN wakes w ON w.id='wake:'||m.id AND w.native_id=s.native_id AND w.endpoint=s.endpoint
          WHERE json_extract(s.spec,'$.provider')='claude'
            AND coalesce(json_extract(json_extract(s.spec,'$.environment.CREW_NATIVE_CONFIG'),'$.claude_api'),0)=0
            AND m.recipient!='concierge' AND m.delivery='admitted' AND m.read_at IS NULL
@@ -197,7 +218,9 @@ pub(super) fn targets(c: &Connection, ms: i64) -> Result<Vec<Value>> {
     let mut out = Vec::new();
     for row in rows {
         let (mail, native, model) = row?;
-        if seen.contains(&native) {
+        if seen.contains(&native)
+            || !crate::refresh::refresh_gate(c, &native)?.wake_allowed(c, &native, &mail)?
+        {
             continue;
         }
         let row = meta(c, &key(&mail, &native), Value::Null)?;

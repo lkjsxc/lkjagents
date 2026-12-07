@@ -2,6 +2,9 @@
 // Validates persisted (untrusted) layout JSON into a normalized tree; null when malformed.
 import { type LayoutNode, normalize } from './layout';
 
+const migrateTab = (tab: string): string =>
+  tab === 'post' ? 'timeline' : tab.startsWith('post~') ? `timeline~${tab.slice(5)}` : tab;
+
 export function parseLayout(value: unknown): LayoutNode | null {
   if (typeof value !== 'object' || value === null) return null;
   const v = value as Record<string, unknown>;
@@ -12,8 +15,8 @@ export function parseLayout(value: unknown): LayoutNode | null {
     return {
       type: 'pane',
       id: v.id,
-      tabs: v.tabs,
-      active: typeof v.active === 'string' ? v.active : '',
+      tabs: [...new Set(v.tabs.map(migrateTab))],
+      active: typeof v.active === 'string' ? migrateTab(v.active) : '',
       ...(v.zoom === 'max' || v.zoom === 'min' ? { zoom: v.zoom } : {}),
     };
   if (v.type !== 'split' || (v.dir !== 'row' && v.dir !== 'col') || !Array.isArray(v.children))

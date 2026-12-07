@@ -22,3 +22,5 @@ pub mod model_policy;
 pub mod owner_posts;
 
 pub mod reverse;
+
+pub mod parked;

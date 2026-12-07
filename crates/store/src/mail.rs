@@ -167,6 +167,7 @@ pub fn admit_at(
         task_id,
         at_ms,
         Kind::Question,
+        None,
     )
 }
 
@@ -191,6 +192,169 @@ impl Kind {
     }
 }
 
+const LATE_PREFIX: &str = "[LATE after stream close] ";
+const UNBOUND_PREFIX: &str = "[UNBOUND ChatGPT report] ";
+
+/// This identity survives addressed follow-ups in the same conversation.
+pub fn conversation(row: &Value) -> Option<&str> {
+    row["mail_lifetime"]
+        .as_str()
+        .or_else(|| row["tracking_id"].as_str())
+}
+
+pub fn replacing_conversation(row: &Value) -> bool {
+    (row["launch_pending"].is_string() && row["launch_pending"] != row["tracking_id"])
+        || (row["continuation_request"]["purpose"] != "mail"
+            && matches!(
+                row["continuation_request"]["stage"].as_str(),
+                Some("attempted" | "uncertain")
+            ))
+}
+
+#[derive(Default)]
+pub struct ReportContext {
+    pub late: Option<&'static str>,
+    pub parent: Option<String>,
+    pub conversation: Option<String>,
+}
+
+/// Resolve an outbound report, including a prompt that predates report bindings.
+pub fn report_context(
+    c: &Connection,
+    sender: &str,
+    binding: Option<&str>,
+) -> Result<ReportContext> {
+    resolve_report(
+        c,
+        sender,
+        binding,
+        Some(|row| conversation(row).is_none() || has_legacy_tracking(row)),
+    )
+}
+
+/// Admit work from a bound conversation or the current prompt that predates binding.
+pub fn admission_context(
+    c: &Connection,
+    sender: &str,
+    binding: Option<&str>,
+) -> Result<ReportContext> {
+    resolve_report(
+        c,
+        sender,
+        binding,
+        Some(|row| {
+            has_legacy_tracking(row)
+                && conversation(row).is_some_and(|id| valid(id) && row["tracking_id"] == id)
+        }),
+    )
+}
+
+/// Job settlement requires the conversation recorded when the job was admitted.
+pub fn conversation_context(
+    c: &Connection,
+    sender: &str,
+    binding: Option<&str>,
+) -> Result<ReportContext> {
+    resolve_report(c, sender, binding, None)
+}
+
+fn has_legacy_tracking(row: &Value) -> bool {
+    row["legacy_report_tracking"].is_string() && row["legacy_report_tracking"] == row["tracking_id"]
+}
+
+fn resolve_report(
+    c: &Connection,
+    sender: &str,
+    binding: Option<&str>,
+    allow_missing_binding: Option<fn(&Value) -> bool>,
+) -> Result<ReportContext> {
+    let Some(name) = sender.strip_prefix("chatgpt:") else {
+        return Ok(ReportContext::default());
+    };
+    let unbound = ReportContext {
+        late: Some("stream_unbound"),
+        ..ReportContext::default()
+    };
+    if binding.is_some_and(|binding| !valid(binding))
+        || (binding.is_none() && allow_missing_binding.is_none())
+    {
+        return Ok(unbound);
+    }
+    let current: Option<String> = db(c
+        .query_row("SELECT row FROM streams WHERE name=?", [name], |row| {
+            row.get(0)
+        })
+        .optional())?;
+    let Some(current) = current else {
+        return Ok(unbound);
+    };
+    let current =
+        crate::strict::parse(current.as_bytes()).map_err(|_| Error::new("stored_payload"))?;
+    let context = |row: &Value, late| ReportContext {
+        late,
+        parent: Some(row["parent"].as_str().unwrap_or("lead").to_owned()),
+        conversation: conversation(row).map(str::to_owned),
+    };
+    let legacy = binding.is_none() && allow_missing_binding.is_some_and(|allow| allow(&current));
+    if legacy || binding.is_some_and(|binding| conversation(&current) == Some(binding)) {
+        let late = if replacing_conversation(&current) {
+            Some("stream_replaced")
+        } else if matches!(current["state"].as_str(), Some("closed" | "retired")) {
+            Some("stream_closed")
+        } else {
+            None
+        };
+        return Ok(context(&current, late));
+    }
+    let Some(binding) = binding else {
+        return Ok(unbound);
+    };
+    if let Some(previous) = current["history"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .rev()
+        .find(|row| conversation(row) == Some(binding))
+    {
+        return Ok(context(previous, Some("stream_replaced")));
+    }
+    Ok(unbound)
+}
+
+pub fn original_text(row: &Value) -> Option<&str> {
+    let text = row["text"].as_str()?;
+    if row["late"] == true {
+        text.strip_prefix(LATE_PREFIX)
+            .or_else(|| text.strip_prefix(UNBOUND_PREFIX))
+    } else {
+        Some(text)
+    }
+}
+
+/// Keep historical and unbound reports for review without admitting a wake.
+pub fn classify_delivery(c: &Connection, row: &mut Value, kind: Kind) -> Result<&'static str> {
+    let sender = row["from"].as_str().ok_or_else(|| Error::new("address"))?;
+    if let Some(reason) = report_context(c, sender, row["sender_conversation"].as_str())?.late {
+        return mark_late(row, reason);
+    }
+    Ok(kind.delivery())
+}
+
+pub fn mark_late(row: &mut Value, reason: &str) -> Result<&'static str> {
+    let body = row["text"]
+        .as_str()
+        .ok_or_else(|| Error::new("stored_payload"))?;
+    let prefix = if reason == "stream_unbound" {
+        UNBOUND_PREFIX
+    } else {
+        LATE_PREFIX
+    };
+    row["text"] = json!(format!("{prefix}{body}"));
+    row["late"] = json!(true);
+    row["late_reason"] = json!(reason);
+    Ok("passive")
+}
+
 /// Sequence lead's digest with the Store's other events, in the admission transaction.
 pub fn record_lead_digest(c: &Connection, id: &str, at: &str) -> Result<()> {
     db(c.execute(
@@ -210,6 +374,7 @@ pub fn admit_options(
     task_id: Option<&str>,
     at_ms: i64,
     kind: Kind,
+    sender_conversation: Option<&str>,
 ) -> Result<Value> {
     let at = timestamp(at_ms)?;
 
@@ -220,7 +385,6 @@ pub fn admit_options(
         return Err(Error::new("passive_task_mail"));
     }
     let mut store = open(state)?;
-    let body_hash = hash(body);
     let tx = db(store
         .connection
         .transaction_with_behavior(TransactionBehavior::Immediate))?;
@@ -236,8 +400,9 @@ pub fn admit_options(
         let row =
             crate::strict::parse(saved_row.as_bytes()).map_err(|_| Error::new("stored_payload"))?;
         if to != recipient
-            || saved_hash != body_hash
+            || original_text(&row) != Some(body)
             || row["from"] != sender
+            || row["sender_conversation"].as_str() != sender_conversation
             || saved_task.as_deref() != task_id
             || row.get("kind").is_some_and(|saved| *saved != json!(kind))
             || (row.get("kind").is_none() && kind != Kind::Question)
@@ -245,22 +410,24 @@ pub fn admit_options(
             return Err(Error::new("mail_id_conflict"));
         }
         db(tx.commit())?;
-        return Ok(json!({"outcome":"noop","mail_id":id,"state":delivery,"body_hash":body_hash}));
+        return Ok(json!({"outcome":"noop","mail_id":id,"state":delivery,"body_hash":saved_hash}));
     }
-    let row =
+    let mut row =
         json!({"id":id,"from":sender,"to":recipient,"text":body,"admitted_at":at,"kind":kind});
+    if let Some(sender_conversation) = sender_conversation {
+        row["sender_conversation"] = json!(sender_conversation);
+    }
+    let delivery = classify_delivery(&tx, &mut row, kind)?;
+    let body_hash = hash(
+        row["text"]
+            .as_str()
+            .ok_or_else(|| Error::new("stored_payload"))?,
+    );
     db(tx.execute(
         "INSERT INTO mail(id,recipient,row,body_hash,delivery,task_id) VALUES(?,?,?,?,?,?)",
-        params![
-            id,
-            recipient,
-            row.to_string(),
-            body_hash,
-            kind.delivery(),
-            task_id
-        ],
+        params![id, recipient, row.to_string(), body_hash, delivery, task_id],
     ))?;
-    if recipient == "lead" && kind.delivery() == "passive" {
+    if recipient == "lead" && delivery == "passive" {
         record_lead_digest(&tx, id, &at)?;
     }
     db(tx.commit())?;
@@ -421,34 +588,35 @@ impl ReceiptCore {
             )
             .optional())?;
         let mut insert = existing.is_none();
-        if let Some((to, n, e, created, delivered)) = existing {
-            if to != recipient || n != native_id || e != endpoint {
-                let reassigned: bool = db(tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sessions s JOIN mail m USING(recipient)
-                     WHERE s.native_id=? AND s.recipient=? AND s.endpoint=? AND s.state='closed'
-                       AND ?='wake:'||m.id AND m.delivery='admitted' AND m.read_at IS NULL
-                       AND NOT EXISTS(SELECT 1 FROM meta WHERE key='mail-output:'||m.id))",
-                    params![n, to, e, id],
-                    |r| r.get(0),
-                ))?;
-                if to != recipient || n == native_id || delivered.is_some() || !reassigned {
-                    return refuse(tx, id, "wake_id_conflict", true, &at);
-                }
-                // The successor gets a notification through its own input owner.
-                // Preserve the closed owner's original binding and possible input.
-                let retired = format!("retired-wake:{}", hash(&json!([id, n, e]).to_string()));
-                db(tx.execute(
-                    "INSERT INTO meta(key,value) VALUES(?,?)",
-                    params![
-                        retired,
-                        json!({"id":id,"recipient":to,"native_id":n,
-                        "endpoint":e,"created_at":created,"delivered_at":delivered})
-                        .to_string()
-                    ],
-                ))?;
-                db(tx.execute("DELETE FROM wakes WHERE id=?", [id]))?;
-                insert = true;
+        if let Some((to, n, e, created, delivered)) = existing
+            && (to != recipient || n != native_id || e != endpoint)
+        {
+            let reassigned: bool = db(tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions s JOIN mail m USING(recipient)
+                 WHERE s.native_id=? AND s.recipient=? AND s.endpoint=? AND s.state='closed'
+                   AND ?='wake:'||m.id AND m.delivery='admitted' AND m.read_at IS NULL
+                   AND NOT EXISTS(SELECT 1 FROM meta WHERE key='mail-output:'||m.id))",
+                params![n, to, e, id],
+                |r| r.get(0),
+            ))?;
+            if to != recipient || n == native_id || !reassigned {
+                return refuse(tx, id, "wake_id_conflict", true, &at);
             }
+            // The successor gets a notification through its own input owner.
+            // Preserve the closed owner's original binding and input evidence.
+            // An acknowledged notification never released the mail body.
+            let retired = format!("retired-wake:{}", hash(&json!([id, n, e]).to_string()));
+            db(tx.execute(
+                "INSERT INTO meta(key,value) VALUES(?,?)",
+                params![
+                    retired,
+                    json!({"id":id,"recipient":to,"native_id":n,
+                    "endpoint":e,"created_at":created,"delivered_at":delivered})
+                    .to_string()
+                ],
+            ))?;
+            db(tx.execute("DELETE FROM wakes WHERE id=?", [id]))?;
+            insert = true;
         }
         if insert {
             db(tx.execute(

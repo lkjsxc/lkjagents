@@ -13,6 +13,103 @@ fn post(c: &Connection, id: &str, recipient: &str, body: &str, at: &str, kind: K
     crate::commands::post(c, id, recipient, "crew-core", body, at, kind)
 }
 
+/// An owned ChatGPT browser read is the only source of these observations.
+/// Mail and suppression commit in the enclosing Core transaction; neither
+/// the provider adapter nor a seat-cap refusal can generate a provider notice.
+pub(super) fn chatgpt_notices(
+    c: &Connection,
+    name: &str,
+    mode: &Value,
+    notices: &Value,
+    at: &str,
+    ms: i64,
+) -> Result<()> {
+    let Some(notices) = notices.as_array() else {
+        return Ok(());
+    };
+    let mode = match mode.as_str() {
+        Some("project") => "project (Pro requested)",
+        Some("xhigh") => "xhigh (Extra High requested)",
+        _ => return Ok(()),
+    };
+    for notice in notices.iter().take(12) {
+        let Some(
+            kind @ ("pro_usage_limit" | "other_provider_limit" | "verification_plan" | "unknown"),
+        ) = notice["kind"].as_str()
+        else {
+            continue;
+        };
+        let Some(raw) = notice["text"]
+            .as_str()
+            .filter(|t| !t.trim().is_empty() && t.len() <= 4800)
+        else {
+            continue;
+        };
+        let scope = notice["scope"]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 128 && raw.contains(s));
+        // Even a Pro stream does not establish Pro scope on its own.
+        if kind == "pro_usage_limit" && scope.is_none() {
+            continue;
+        }
+        let reset = notice["reset"]
+            .as_str()
+            .filter(|s| !s.is_empty() && raw.contains(s));
+        // A changing countdown is not a new reset window. If the provider
+        // supplies no stable reset label, remember one notice per stream/class.
+        // Never guess the timezone or expiry of an ambiguous provider label.
+        let window = reset.filter(|_| notice["relative_reset"] != true).map(|s| {
+            let label = notice["reset_window"]
+                .as_str()
+                .filter(|w| !w.is_empty() && w.len() <= 256)
+                .unwrap_or(s);
+            label
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase()
+        });
+        let identity = hash(&json!([name, kind, window]).to_string());
+        let key = format!("chatgpt-notice:{identity}");
+        if !meta(c, &key, Value::Null)?.is_null() {
+            continue;
+        }
+        let seen = notice["observed_at"]
+            .as_str()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .filter(|t| t.timestamp_millis() <= ms)
+            .or_else(|| chrono::DateTime::parse_from_rfc3339(at).ok())
+            .ok_or("chatgpt_notice_time")?;
+        let jst = seen
+            .with_timezone(&chrono::FixedOffset::east_opt(9 * 3600).unwrap())
+            .format("%Y-%m-%d %H:%M:%S JST");
+        let (to, mail_kind) = if kind == "pro_usage_limit" {
+            // Like the owner-facing Edge cleanup notice: an actionable mail
+            // wakes concierge; a passive lead FYI would not notify the owner now.
+            ("concierge", Kind::Question)
+        } else {
+            ("lead", Kind::Fyi)
+        };
+        let body = format!(
+            "ChatGPT provider notice ({kind}). Stream: chatgpt:{name}. Mode: {mode}. Provider scope: {}. Observed: {jst}.\nReset text: {}\nProvider notice: {raw}{}",
+            scope.unwrap_or("not explicitly shown"),
+            reset.unwrap_or("not shown"),
+            if kind == "pro_usage_limit" {
+                "\nPlease inform the owner now."
+            } else {
+                ""
+            }
+        );
+        post(c, &key, to, &body, at, mail_kind)?;
+        put_meta(
+            c,
+            &key,
+            &json!({"observed_at":seen.to_rfc3339(),"reset":reset,"kind":kind}),
+        )?;
+    }
+    Ok(())
+}
+
 pub(super) fn limit(c: &Connection, body: &Value, at: &str, ms: i64) -> Result<Value> {
     let kind = text(body, "kind")?;
     if !["mythos", "fable", "opus", "weekly", "5-hour", "session"].contains(&kind) {
@@ -99,9 +196,9 @@ pub(super) fn observe(c: &Connection, body: &Value, at: &str, ms: i64) -> Result
     Ok(json!({"outcome":"maintenance_observed"}))
 }
 pub(super) fn storage(c: &Connection, bytes: u64, at: &str, ms: i64) -> Result<()> {
-    let band = if bytes < 150_000_000_000 {
+    let band = if crate::storage::heavy_launch_held(bytes) {
         "paused"
-    } else if bytes < 250_000_000_000 {
+    } else if bytes < crate::storage::WARNING_FLOOR {
         "warning"
     } else {
         "normal"
@@ -114,8 +211,8 @@ pub(super) fn storage(c: &Connection, bytes: u64, at: &str, ms: i64) -> Result<(
             &format!("storage:{serial}:{ms}"),
             "lead",
             &format!(
-                "Workspace pool has {:.1} GB free. {}",
-                bytes as f64 / 1e9,
+                "Workspace pool has {:.1} GiB free. {}",
+                bytes as f64 / crate::storage::GIB as f64,
                 if band == "paused" {
                     "New GPU captures, large builds and media jobs are held."
                 } else {

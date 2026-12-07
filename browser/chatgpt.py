@@ -36,13 +36,14 @@ LOAD_LIMIT_JS = r"""
   const loadLimit = {ok: false, load_limited: true, why: """ + json.dumps(LOAD_LIMIT_WHY) + r"""};
 """
 
-VISIBLE_TEXT_JS = r"""(root, limit, excluded = null) => {
+VISIBLE_TEXT_JS = r"""(root, limit, excluded = null, excludedSelector = null) => {
   const parts = [];
   let length = 0;
   const walk = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
   for (let n = walk.nextNode(); n && length < limit; n = walk.nextNode()) {
     const el = n.parentElement;
     if (!el || excluded?.contains(el) || el.closest('.sr-only') ||
+        (excludedSelector && el.closest(excludedSelector)) ||
         (el.checkVisibility && !el.checkVisibility({visibilityProperty: true, opacityProperty: true}))) continue;
     const text = n.textContent.trim();
     if (text) {
@@ -51,6 +52,36 @@ VISIBLE_TEXT_JS = r"""(root, limit, excluded = null) => {
     }
   }
   return parts.join(' ').slice(0, limit);
+}"""
+
+# Reporting is independent of the existing NOTICE send guard. Never use
+# authored messages, the editable draft, or the model picker's button caption
+# as evidence that a provider limit names Pro.
+NOTICE_TEXTS_JS = r"""(visibleText) => {
+  const authored = '[data-response-body], .markdown, [data-user-message-bubble], [data-message-author-role="user"], [contenteditable=true], .sr-only';
+  const excluded = authored + ', button, [role=button]';
+  const lastTurn = [...document.querySelectorAll('main [data-talvt-turn-state]')].at(-1);
+  const hint = /上限|制限|リセット|利用でき|使用でき|アップグレード|確認が必要|しばらくしてから|limit|quota|reset|unavailable|not (?:currently )?available|isn['’]t available|can(?:not|['’]t) (?:use|access)|利用不可|使用不可|too many|try again|upgrade|verify|verification/i;
+  const seen = new Set();
+  const add = (text, explicit = false) => {
+    if (text && (explicit || hint.test(text))) seen.add(text);
+  };
+  const ed = document.querySelector('form[data-chatgpt-composer] div.ProseMirror[contenteditable=true]');
+  const form = ed?.closest('form');
+  // Keep independently exposed banners separate; a reset for an image
+  // alert must not be attributed to a neighboring Pro alert.
+  if (form) {
+    const nearExcluded = excluded + ', [data-talvt-turn-state], [data-message-author-role=assistant], [role=dialog], [role=alertdialog], [role=alert], [role=status]';
+    for (const root of [form, ...[...(form.parentElement?.children || [])].filter(e => e !== form)])
+      add(visibleText(root, 1200, ed, nearExcluded));
+  }
+  for (const el of document.querySelectorAll('[role=dialog], [role=alertdialog], [role=alert], [role=status]')) {
+    const turn = el.closest('[data-talvt-turn-state]');
+    if ((turn && turn !== lastTurn) || el.closest(authored) || el.querySelector(authored) ||
+        (el.checkVisibility && !el.checkVisibility({visibilityProperty:true, opacityProperty:true}))) continue;
+    add(visibleText(el, 1200, null, excluded), el.getAttribute('role') !== 'status');
+  }
+  return [...seen].slice(0, 12);
 }"""
 
 COMPOSER_TEXT_JS = r"""(editor) => {
@@ -95,8 +126,28 @@ COMMON_JS = r"""
     o.dialogs = [...document.querySelectorAll('[role=dialog], [role=alertdialog]')].map(e => visibleText(e, 300)).filter(t => t);
     o.alerts = [...document.querySelectorAll('[role=alert]')].map(e => visibleText(e, 300)).filter(t => t);
     o.login = [...document.querySelectorAll('button, a')].filter(e => /^(log in|sign up|ログイン|サインアップ|新規登録)/i.test((e.textContent || '').trim())).length;
+    o.notice_texts = (""" + NOTICE_TEXTS_JS + r""")(visibleText);
     return o;
-  });
+  }).then(rememberNotices);
+  // Keep transient evidence through hydration retries and terminal refusals.
+  const rememberNotices = snapshot => {
+    if (!snapshot || !/^https:\/\/chatgpt\.com(?:\/|$)/.test(snapshot.url)) return snapshot;
+    if (typeof out === 'undefined') return snapshot;
+    if (typeof P !== 'undefined' && P.url) {
+      const identity = u => (u.match(/^https:\/\/chatgpt\.com\/(?:g\/(g-p-[0-9a-f]{32})[^\/]*\/)?c\/([0-9a-f-]{20,})$/) || []).slice(1).join('/');
+      if (!identity(P.url) || identity(P.url) !== identity(snapshot.url)) return snapshot;
+    } else if (typeof P !== 'undefined' && P.project && typeof projectUrl !== 'undefined') {
+      const project = u => (u.match(/^https:\/\/chatgpt\.com\/g\/(g-p-[0-9a-f]{32})[^\/]*\//) || [])[1];
+      if (!project(projectUrl) || project(projectUrl) !== project(snapshot.url)) return snapshot;
+    }
+    for (const text of snapshot.notice_texts || []) {
+      if (!text) continue;
+      out.notice_texts ??= [];
+      if (out.notice_texts.length < 12 && !out.notice_texts.some(n => n.text === text))
+        out.notice_texts.push({text, observed_at: new Date().toISOString()});
+    }
+    return snapshot;
+  };
   const ED = 'form[data-chatgpt-composer] div.ProseMirror[contenteditable=true]';
   const inspectDraft = (saved, text, url) => {
     if (saved && (saved.url !== url || (text !== '' && text !== saved.text)))
@@ -138,7 +189,7 @@ FIND_JS = r"""(name, click) => {
   return {rows: btns.length, leaves: leaves.length};
 }"""
 
-READ_JS = r"""(stopSrc, researchPrompt, submissionPrompt, collectAnswer = false, latestSubmission = false, launchSubmission = false) => {
+READ_JS = (r"""(stopSrc, researchPrompt, submissionPrompt, collectAnswer = false, latestSubmission = false, launchSubmission = false, expandLaunchAt = null) => {
   const STOP = new RegExp(stopSrc, 'i');
   const vis = (e) => e.checkVisibility ? e.checkVisibility({visibilityProperty: true, opacityProperty: true}) : true;
   const visibleText = """ + VISIBLE_TEXT_JS + r""";
@@ -160,31 +211,87 @@ READ_JS = r"""(stopSrc, researchPrompt, submissionPrompt, collectAnswer = false,
   };
   o.latest_user_id = userId(users.at(-1));
   const userBody = e => e.matches(bubble) ? e : e.querySelector(bubble) || e;
+  const foldSelector = 'button[type="button"][aria-expanded][data-thread-find-skip="true"][data-markdown-copy="exclude"]';
+  const userFolds = body => body.matches(bubble) ? [...body.querySelectorAll(foldSelector)] : [];
+  const fullyShown = folds => !folds.length || (folds.length === 1 && folds[0].getAttribute('aria-expanded') === 'true');
+  const userError = '[data-message-status="error"], [data-testid*="error"]';
+  const userUnreadable = userError + ', [aria-busy="true"]';
   const readableUser = e => !!e && vis(e) && vis(userBody(e)) &&
-    !e.closest('[data-message-status="error"], [data-testid*="error"], .sr-only') &&
-    !e.matches('[aria-busy="true"]');
-  if (launchSubmission) {
-    o.first_user_id = userId(users[0]);
-    // Keep an optional provider ordinal for diagnostics. Its numbering base
-    // is not a witnessed contract and cannot establish prompt identity or
-    // prove that all earlier history has been mounted.
-    const turnMarker = users[0]?.closest('[data-testid^="conversation-turn-"]')?.getAttribute('data-testid');
-    const turnIndex = turnMarker?.match(/^conversation-turn-([0-9]+)$/)?.[1];
-    o.first_user_index = turnIndex === undefined ? null : Number(turnIndex);
-    o.first_user_readable = readableUser(users[0]);
-  }
+    !e.closest(userError + ', .sr-only') && !e.matches('[aria-busy="true"]') &&
+    !userBody(e).querySelector(userUnreadable) && !userBody(e).matches(userUnreadable) &&
+    (e.matches(bubble) || e.querySelectorAll(bubble).length <= 1);
+  const firstMarker = users[0]?.closest('[data-testid^="conversation-turn-"]')?.getAttribute('data-testid');
+  const firstIndex = firstMarker?.match(/^conversation-turn-([0-9]+)$/)?.[1];
+  // Zero- and one-based launch ordinals have both been supported. A known
+  // later ordinal cannot prove the first turn when earlier history is absent.
+  // An absent ordinal is not positive evidence; the exact launch/address/ID
+  // checks still apply.
+  const firstIsLaunch = firstIndex === undefined || Number(firstIndex) <= 1;
+  const literalRoot = (body, fold) => {
+    // The literal pre-wrap bubble retains source whitespace, unlike a
+    // rendered Markdown paragraph. Walk only an unambiguous wrapper chain;
+    // never select a convenient descendant while dropping sibling content.
+    const neutral = e => /^(DIV|SPAN|BDI)$/.test(e.tagName);
+    let root = body;
+    if (!neutral(root)) return null;
+    while (!/^(pre|pre-wrap|break-spaces)$/.test(getComputedStyle(root).whiteSpace)) {
+      const children = [...root.children].filter(e => e !== fold);
+      if (children.length !== 1 ||
+          [...root.childNodes].some(n => n.nodeType === Node.TEXT_NODE && n.textContent.trim())) return null;
+      root = children[0];
+      if (!neutral(root) || !vis(root)) return null;
+    }
+    return root;
+  };
+  const literalText = root => {
+    // Only literal text/inline wrappers and verbatim links are a lossless
+    // representation. Do not flatten semantic markup or block boundaries.
+    let unsupported = false, unreadable = false;
+    const read = parent => [...parent.childNodes].map(n => {
+      if (n.nodeType === Node.TEXT_NODE) return n.textContent;
+      if (n.nodeType !== Node.ELEMENT_NODE) return '';
+      const display = getComputedStyle(n).display;
+      if (!vis(n)) { unreadable = true; return ''; }
+      if (n.tagName === 'BR') return '\n';
+      if (n.tagName === 'WBR') return '';
+      const inline = /^inline(?:-|$)/.test(display);
+      if (!inline || !/^(SPAN|DIV|BDI|A)$/.test(n.tagName)) {
+        unsupported = true;
+        return '';
+      }
+      const text = read(n);
+      if (n.tagName === 'A') {
+        const href = n.getAttribute('href');
+        if (!href || !/^https?:\/\//i.test(href) || (text !== href && text !== n.href))
+          unsupported = true;
+      }
+      return text;
+    }).join('');
+    const text = read(root);
+    return {text, unsupported, unreadable};
+  };
   const userMatches = (e, prompt) => {
     const body = userBody(e);
-    const units = [...body.querySelectorAll('[data-search-result-target] [dir="auto"]')]
-      .filter(unit => !unit.parentElement.closest('[dir="auto"]') && vis(unit));
-    if (!units.length && body.querySelector('[data-search-result-target] [dir="auto"]')) return false;
-    const roots = units.length ? units : [body];
-    // Reconstruct only the formatting witnessed in the bubble. In particular,
-    // link destinations and code delimiters must survive the comparison.
+    const folds = userFolds(body);
+    if (!fullyShown(folds)) return false;
+    // Direction is inherited independently of search-result ownership. The
+    // old closest('[dir="auto"]') test could exclude every inner text unit,
+    // and joining units with newlines invented separators between inline
+    // fragments. Read the entire bubble instead of treating search targets
+    // as paragraphs (or dropping non-target siblings).
+    const units = [...body.querySelectorAll('[data-search-result-target] [dir="auto"], [data-search-result-target][dir="auto"]')];
+    if (units.some(unit => !vis(unit))) return false;
+    const root = literalRoot(body, folds[0]);
+    if (root) {
+      const raw = literalText(root);
+      if (raw.unreadable) return false;
+      if (!raw.unsupported) return raw.text === prompt;
+    }
+    // Reconstruct only the formatting witnessed in the complete bubble.
+    // Link destinations and code delimiters must survive the comparison.
     for (const [bullet, strong, emphasis] of [['-', '**', '*'], ['*', '**', '*'], ['+', '**', '*'], ['-', '__', '_']]) {
       for (const paragraph of ['\n\n', '\n']) {
-        if (roots.map(root => markdown(root, {prompt: true, bullet, paragraph, strong, emphasis}))
-            .join(paragraph) === prompt) return true;
+        if (markdown(body, {prompt: true, bullet, paragraph, strong, emphasis}) === prompt) return true;
       }
     }
     return false;
@@ -217,14 +324,36 @@ READ_JS = r"""(stopSrc, researchPrompt, submissionPrompt, collectAnswer = false,
   o.statuses = [...new Set([...document.querySelectorAll('main [role=status]')].map(e => (e.textContent || '').trim().slice(0, 120)).map(t => t.length % 2 === 0 && t.slice(0, t.length / 2) === t.slice(t.length / 2) ? t.slice(0, t.length / 2) : t).filter(t => t))];
   o.times = [...document.querySelectorAll('main time')].map(t => t.getAttribute('datetime') || t.textContent).slice(-1);
   o.dialogs = [...document.querySelectorAll('[role=dialog], [role=alertdialog], [role=alert]')].map(e => visibleText(e, 300)).filter(t => t);
+  o.notice_texts = (""" + NOTICE_TEXTS_JS + r""")(visibleText);
   o.login = [...document.querySelectorAll('button, a')].filter(e => /^(log in|sign up|ログイン|サインアップ|新規登録)/i.test((e.textContent || '').trim())).length;
   const main = document.querySelector('main');
   o.load_error = !o.user && !o.turns && !main?.querySelector('[data-response-body], [data-message-author-role="assistant"]') &&
     /Unable to load/i.test(main?.innerText || '');
   o.load_limited = !o.user && !o.turns && !main?.querySelector('[data-response-body], [data-message-author-role="assistant"]') &&
     /A temporary limit is preventing this chat from loading\. Try again later\./i.test(main?.innerText || '');
+  if (o.load_limited) o.notice_texts.push((main.innerText.match(/A temporary limit is preventing this chat from loading\. Try again later\./i) || [])[0]);
+  if (launchSubmission || expandLaunchAt) {
+    o.first_user_id = userId(user);
+    o.first_user_index = firstIndex === undefined ? null : Number(firstIndex);
+    const readable = firstIsLaunch && readableUser(user);
+    const folds = readable ? userFolds(userBody(user)) : [];
+    o.first_user_readable = readable && fullyShown(folds);
+    // The saved bubble may mount only a prefix of a long prompt. Expand the
+    // display control on the known conversation and read the full turn on a
+    // later sample, even when the visible prefix happens to match.
+    if (expandLaunchAt && o.first_user_id && !o.login && readable && folds.length === 1) {
+      const identity = url => url.match(/^https:\/\/chatgpt\.com\/(?:g\/(g-p-[0-9a-f]{32})[^\/]*\/)?c\/([0-9a-f-]{20,})$/)?.slice(1).join('/');
+      const [fold] = folds;
+      if (identity(o.url) && identity(o.url) === identity(expandLaunchAt) &&
+          fold.getAttribute('aria-expanded') === 'false' && vis(fold) && !fold.disabled) {
+        fold.click();
+        o.expanded_user_prompt = true;
+      }
+    }
+  }
   if (submissionPrompt && !o.login && readableUser(user) &&
-      (!launchSubmission || o.first_user_readable) && userMatches(user, submissionPrompt)) {
+      (latestSubmission || firstIsLaunch) &&
+      o.first_user_readable !== false && userMatches(user, submissionPrompt)) {
     o.submitted_user_match = true;
     const id = userId(user);
     if (id) o.submitted_user_id = id;
@@ -250,13 +379,13 @@ READ_JS = r"""(stopSrc, researchPrompt, submissionPrompt, collectAnswer = false,
       const text = markdown(answerBody).trim();
       if (text) o.answer = {id: answerId, text};
     }
-    if (researchPrompt && user && vis(user) && vis(userBody(user)) &&
+    if (researchPrompt && readableUser(user) && firstIsLaunch &&
         userMatches(user, researchPrompt)) {
       o.research = {id: answerId, metaLine: (__TERMINAL_PARAGRAPH__)(answerBody)};
     }
   }
   return o;
-}""".replace("__TERMINAL_PARAGRAPH__", TERMINAL_PARAGRAPH).replace(
+}""").replace("__TERMINAL_PARAGRAPH__", TERMINAL_PARAGRAPH).replace(
     "__MARKDOWN__", Path(__file__).with_name("chatgpt_markdown.js").read_text(encoding="utf-8"))
 
 PICKER_JS = r"""
@@ -470,10 +599,12 @@ SAVED_SUBMISSION_JS = LOAD_LIMIT_JS + r"""
         }
       }
       snapshot = null;
+      let expanded = false;
       for (let i = 0; i < 25; i++) {
         await sleep(1000);
-        snapshot = await read().catch(() => null);
+        snapshot = await read(expanded ? null : url).catch(() => null);
         if (snapshot && (!sameAddress(snapshot) || snapshot.login || snapshot.load_limited)) return snapshot;
+        expanded ||= !!snapshot?.expanded_user_prompt;
         if (snapshot && ready(snapshot)) return snapshot;
         if (snapshot?.load_error && navigation === 0) break;
       }
@@ -484,14 +615,14 @@ SAVED_SUBMISSION_JS = LOAD_LIMIT_JS + r"""
     loadConversation(url, read, sameAddress, snapshot => !!snapshot.submitted_user_id);
 """
 
-SUBMIT_JS = r"""async (page) => {
+SUBMIT_JS = r"""async (page, resume = null) => {
   const P = __PARAMS__;
-  const out = {stage: 'open', sent: false};
+  const out = resume?.out || {stage: 'open', sent: false};
 """ + COMMON_JS + PICKER_JS + SAVED_SUBMISSION_JS + r"""
-  let projectUrl = 'https://chatgpt.com/';
+  let projectUrl = resume?.projectUrl || 'https://chatgpt.com/';
   const verifyPicker = P.mode === 'xhigh' || (P.mode === 'project' && P.project?.toLowerCase() === 'example-project');
   const requestedEffort = P.mode === 'xhigh' ? 'Extra High (極高)' : 'Pro';
-  let previousPicker = null;
+  let previousPicker = resume?.previousPicker || null;
   const done = async (o) => {
     if (previousPicker) {
       try {
@@ -507,7 +638,15 @@ SUBMIT_JS = r"""async (page) => {
     return JSON.stringify(Object.assign(out, o));
   };
   const stopHere = async (why) => done({ok: false, why, snapshot: await look().catch(e => String(e))});
+  const CONV = P.project
+    ? /^https:\/\/chatgpt\.com\/g\/g-p-[0-9a-f]{32}[^\/]*\/c\/[0-9a-f-]{20,}$/
+    : /^https:\/\/chatgpt\.com\/c\/[0-9a-f-]{20,}$/;
+  const ownsLocator = url => CONV.test(url) && (!P.project || url.split('/')[4].slice(0, 36) === projectUrl.split('/')[4].slice(0, 36));
+  const read = (expandLaunchAt = null) => page.evaluate(([src, prompt, address]) =>
+    (%READ%)(src, null, prompt, false, false, false, address),
+    [STOP.source, P.message, expandLaunchAt]).then(rememberNotices).catch(() => null);
   try {
+    if (!resume) {
     // Open the standalone research composer, or the exact signed-in project.
     await page.goto('https://chatgpt.com/', {waitUntil: 'domcontentloaded'});
     if (P.project) {
@@ -611,26 +750,30 @@ SUBMIT_JS = r"""async (page) => {
     if (clicked !== 'clicked') { out.sent = false; return await stopHere(clicked + ' just before sending (a draft may remain)'); }
     out.sent = 'clicked';
     out.clicked_at = new Date().toISOString();
-    // 5. Observe the sent user message. Tool activity and fast replies can skip
-    // the assistant states used by status checks.
-    const CONV = P.project
-      ? /^https:\/\/chatgpt\.com\/g\/g-p-[0-9a-f]{32}[^\/]*\/c\/[0-9a-f-]{20,}$/
-      : /^https:\/\/chatgpt\.com\/c\/[0-9a-f-]{20,}$/;
-    const read = () => page.evaluate(([src, prompt]) => (%READ%)(src, null, prompt),
-      [STOP.source, P.message]).catch(() => null);
-    let userId = null;
-    for (let i = 0; i < 45; i++) {
-      await sleep(1000);
+    // Return the locator to the host before any saved-turn readback, reload,
+    // composer cleanup or model restoration. Even a URL without a mounted
+    // user bubble is valuable; it is not confirmation of the send.
+    for (let i = 0; i <= 45; i++) {
+      const url = page.url();
+      if (ownsLocator(url)) {
+        out.url = url;
+        return JSON.stringify({checkpoint: {out, projectUrl, previousPicker}});
+      }
+      // Only read the page when no locator is available. Preserve the
+      // provider load-limit backoff even if navigation has not happened.
       const w = await read();
-      if (!out.url) {
-        const url = w?.url || page.url();
-        if (CONV.test(url)) out.url = url;
+      const observed = page.url();
+      if (ownsLocator(observed)) {
+        out.url = observed;
+        return JSON.stringify({checkpoint: {out, projectUrl, previousPicker}});
       }
       if (w?.load_limited) return done({...loadLimit, why: 'uncertain'});
-      const id = w && w.url === out.url ? w.submitted_user_id : null;
-      if (id && id === userId) break;
-      userId = id;
+      if (i < 45) await sleep(1000);
     }
+    return done({ok: false, why: 'uncertain'});
+    }
+    // The host has durably recorded the locator before resuming this lease.
+    // Reload and prove the exact saved turn, never click Send again.
     const confirmed = saved => {
       out.seen_at = new Date().toISOString();
       if (!saved.dialogs.length) {
@@ -683,13 +826,45 @@ DISCOVER_JS = r"""async (page) => {
   const deadline = Date.now() + 240000;
   const finish = o => JSON.stringify(o);
   const projectKey = u => (u.match(/^https:\/\/chatgpt\.com\/g\/(g-p-[0-9a-f]{32})[^/]*\/project$/) || [])[1];
-  const key = u => (u.match(/^https:\/\/chatgpt\.com\/g\/(g-p-[0-9a-f]{32})[^/]*\/c\/([0-9a-f-]{20,})$/) || []).slice(1).join('/');
+  const standalone = !P.project;
+  const key = u => (u.match(standalone
+    ? /^https:\/\/chatgpt\.com\/c\/([0-9a-f-]{20,})$/
+    : /^https:\/\/chatgpt\.com\/g\/(g-p-[0-9a-f]{32})[^/]*\/c\/([0-9a-f-]{20,})$/) || []).slice(1).join('/');
 """ + SAVED_SUBMISSION_JS + r"""
   const matches = [];
   const uncertain = (why, extra = {}) => finish({ok: false, why, uncertain: true,
     matches: matches.map(m => m.url), ...extra});
   try {
     let projectUrl = P.projectUrl;
+    let project = null, query = null;
+    if (standalone) {
+      // Search is candidate enumeration, never proof. Use a unique crew
+      // probe marker when present; otherwise use the delimited stream name.
+      const markers = [...new Set(P.submissionPrompt.match(/\bxhigh-probe-[a-z0-9_-]+\b/g) || [])];
+      query = markers.length === 1 ? markers[0] :
+        P.submissionPrompt.match(/^You are (?:crew member )?(chatgpt:[a-z][a-z0-9_-]{0,31})(?=[.\s])/)?.[1];
+      if (!query) return uncertain('the standalone launch has no searchable crew identity');
+      await page.goto('https://chatgpt.com/', {waitUntil: 'domcontentloaded', timeout: 15000});
+      const search = page.locator('[data-testid="search-chats-button"]').or(
+        page.getByRole('button', {name: /^(Search chats|Search conversations|チャットを検索|チャットの検索)$/i}));
+      try {
+        await search.first().waitFor({state: 'visible', timeout: 15000});
+        if (await search.count() !== 1) return uncertain('the exact conversation search could not be located');
+        await search.click();
+      } catch {
+        return uncertain('the exact conversation search could not be located');
+      }
+      const dialog = page.getByRole('dialog');
+      const input = dialog.locator('input:not([type=hidden])');
+      try {
+        await input.first().waitFor({state: 'visible', timeout: 10000});
+        if (await dialog.count() !== 1 || await input.count() !== 1)
+          return uncertain('the conversation search input is ambiguous');
+        await input.fill(query);
+      } catch {
+        return uncertain('the conversation search input could not be read');
+      }
+    } else {
     if (!projectKey(projectUrl || '')) {
       await page.goto('https://chatgpt.com/', {waitUntil: 'domcontentloaded', timeout: 15000});
       let found;
@@ -705,7 +880,7 @@ DISCOVER_JS = r"""async (page) => {
       for (let i = 0; i < 20 && !projectKey(page.url()); i++) await sleep(500);
       projectUrl = page.url();
     }
-    const project = projectKey(projectUrl || '');
+    project = projectKey(projectUrl || '');
     if (!project) return uncertain('the exact project page did not open');
     await page.goto(projectUrl, {waitUntil: 'domcontentloaded', timeout: 15000});
     let ready = false;
@@ -718,6 +893,7 @@ DISCOVER_JS = r"""async (page) => {
       await sleep(1000);
     }
     if (!ready) return uncertain('the project heading could not be confirmed');
+    }
     const listed = new Map();
     // DOM-only pagination has no server total. Traverse each viewport and
     // require ten quiet one-second observations at the end. This bounded
@@ -726,25 +902,30 @@ DISCOVER_JS = r"""async (page) => {
     const quietSamples = 10;
     let stable = 0, complete = false;
     for (let i = 0; i < 80 && Date.now() < deadline; i++) {
-      const view = await page.evaluate(([name, message, reset]) => {
-        const main = document.querySelector('main');
-        if (!main || main.querySelector('h1')?.textContent.trim() !== name) return null;
+      const view = await page.evaluate(([name, message, reset, query]) => {
+        const roots = query ? [...document.querySelectorAll('[role=dialog]')].filter(e => e.checkVisibility()) : [];
+        const main = query ? (roots.length === 1 ? roots[0] : null) : document.querySelector('main');
+        if (!main || (query ? main.querySelector('input')?.value !== query :
+            main.querySelector('h1')?.textContent.trim() !== name)) return null;
         // End-of-preview is not a complete handle boundary: a server can
         // truncate it in the middle. Compare only delimited handles, not the
         // optional wording that precedes them.
         const launch = /^You are (?:crew member )?chatgpt:([a-z][a-z0-9_-]{0,31})(?=[.\s])/;
         const expected = message.match(launch)?.[1];
+        if (query && [...main.querySelectorAll('[role=option]')].some(e =>
+            e.checkVisibility() && !e.matches('a[href*="/c/"]') && !e.querySelector('a[href*="/c/"]') &&
+            !e.closest('a[href*="/c/"]'))) return null;
         const rows = [...main.querySelectorAll('a[href*="/c/"]')].map(a => {
           // The project list shows the first-message preview. Its exact crew
           // addressee only narrows candidates; titles never prove a match.
           // Missing/unrecognized previews are retained for saved-turn readback.
           const preview = a.querySelector('div.truncate')?.textContent.trim();
           const addressee = preview?.match(launch)?.[1];
-          return {url: a.href, candidate: !expected || !addressee || addressee === expected};
+          return {url: a.href, candidate: !!query || !expected || !addressee || addressee === expected};
         });
         const ancestors = [];
-        for (let e = main.parentElement; e; e = e.parentElement) ancestors.push(e);
-        const scrollers = [...new Set([document.scrollingElement, main, ...ancestors, ...main.querySelectorAll('*')])]
+        if (!query) for (let e = main.parentElement; e; e = e.parentElement) ancestors.push(e);
+        const scrollers = [...new Set([...(query ? [] : [document.scrollingElement]), main, ...ancestors, ...main.querySelectorAll('*')])]
           .filter(e => e && !e.closest('form[data-chatgpt-composer]') && e.clientHeight > 0 &&
             e.scrollHeight > e.clientHeight + 10 &&
             (e === document.scrollingElement || /(auto|scroll)/.test(getComputedStyle(e).overflowY)));
@@ -759,18 +940,18 @@ DISCOVER_JS = r"""async (page) => {
         }
         const more = [...main.querySelectorAll('button')].some(b => !b.disabled && b.checkVisibility() &&
           /^(?:load more|show more|more chats|もっと見る|さらに表示)$/i.test(b.textContent.trim()));
-        const busy = [...document.querySelectorAll('[role=progressbar], [aria-busy=true], [data-loading="true"], [data-testid*="skeleton"], [class*="skeleton"], .animate-pulse')]
+        const busy = [...(query ? main : document).querySelectorAll('[role=progressbar], [aria-busy=true], [data-loading="true"], [data-testid*="skeleton"], [class*="skeleton"], .animate-pulse')]
           .some(e => e.checkVisibility() && !e.closest('form[data-chatgpt-composer]'));
         return {url: location.href, rows, busy, more,
           bottom: !reset && !moved && rows.length > 0 &&
             scrollers.every(e => e.scrollTop + e.clientHeight >= e.scrollHeight - 2)};
-      }, [P.project, P.submissionPrompt, i === 0]);
-      if (!view || projectKey(view.url) !== project || view.more)
-        return uncertain('the project conversation list could not be exhausted');
+      }, [P.project, P.submissionPrompt, i === 0, query]);
+      if (!view || (standalone ? view.url !== 'https://chatgpt.com/' : projectKey(view.url) !== project) || view.more)
+        return uncertain(standalone ? 'the conversation search results could not be exhausted' : 'the project conversation list could not be exhausted');
       const before = listed.size;
       for (const row of view.rows) {
         const identity = key(row.url);
-        if (identity.startsWith(project + '/')) {
+        if (standalone ? !!identity : identity.startsWith(project + '/')) {
           const prior = listed.get(identity);
           listed.set(identity, {url: row.url, candidate: row.candidate || prior?.candidate || false});
         }
@@ -780,14 +961,15 @@ DISCOVER_JS = r"""async (page) => {
       if (stable >= quietSamples) { complete = true; break; }
       await sleep(1000);
     }
-    if (!complete) return uncertain('the project conversation list did not settle');
+    if (!complete) return uncertain(standalone ? 'the conversation search results did not settle' : 'the project conversation list did not settle');
     const candidates = [...listed.values()].filter(row => row.candidate);
-    if (candidates.length > 24) return uncertain('too many project candidates for one complete readback',
+    if (candidates.length > 24) return uncertain('too many conversation candidates for one complete readback',
       {candidate_count: candidates.length});
-    const read = () => page.evaluate(prompt => (%READ%)('stop|停止', null, prompt, false, false, true), P.submissionPrompt);
+    const read = (expandLaunchAt = null) => page.evaluate(([prompt, address]) =>
+      (%READ%)('stop|停止', null, prompt, false, false, true, address), [P.submissionPrompt, expandLaunchAt]);
     let unreadable = 0;
     for (const candidate of candidates) {
-      if (Date.now() > deadline - 65000) return uncertain('the project candidate scan is incomplete');
+      if (Date.now() > deadline - 65000) return uncertain('the conversation candidate scan is incomplete');
       const same = s => key(s.url) === key(candidate.url);
       const first = await loadConversation(candidate.url, read, same,
         s => !!s.first_user_id && s.first_user_readable);
@@ -810,13 +992,13 @@ DISCOVER_JS = r"""async (page) => {
       if (first.submitted_user_id) matches.push({url: second.url, first, second});
     }
     if (matches.length > 1) return uncertain('multiple saved conversations contain the exact launch prompt');
-    if (unreadable) return uncertain('a project candidate could not be read completely', {unreadable});
+    if (unreadable) return uncertain('a conversation candidate could not be read completely', {unreadable});
     if (!matches.length) return uncertain('no saved conversation contains the exact launch prompt');
     return finish({ok: true, ...matches[0], discovery: {
       project_url: projectUrl, listed: listed.size, candidates: candidates.length, complete: true,
-      inventory: 'rendered_dom', quiet_observations: quietSamples}});
+      inventory: standalone ? 'rendered_search_results' : 'rendered_dom', quiet_observations: quietSamples}});
   } catch (e) {
-    return uncertain('project readback failed: ' + String(e).slice(0, 200));
+    return uncertain('conversation readback failed: ' + String(e).slice(0, 200));
   }
 }"""
 
@@ -826,8 +1008,10 @@ STATUS_JS = r"""async (page) => {
   const done = (o) => JSON.stringify(Object.assign(out, o));
 """ + COMMON_JS + SAVED_SUBMISSION_JS + r"""
   try {
-    const read = () => page.evaluate(([src, research, submission, answer, latest, launch]) => (%READ%)(src, research, submission, answer, latest, launch),
-      [STOP.source, P.researchPrompt ?? null, P.submissionPrompt ?? null, P.collectAnswer ?? false, P.latestSubmission ?? false, P.launchSubmission ?? false]);
+    const read = (expandLaunchAt = null) => page.evaluate(([src, research, submission, answer, latest, launch, address]) =>
+      (%READ%)(src, research, submission, answer, latest, launch, address),
+      [STOP.source, P.researchPrompt ?? null, P.submissionPrompt ?? null, P.collectAnswer ?? false, P.latestSubmission ?? false,
+        P.launchSubmission ?? false, P.launchSubmission ? expandLaunchAt : null]).then(rememberNotices);
     // The address is compared by project id and conversation id: the page adds or drops the project's name in it.
     const ids = (u) => (u.match(/^https:\/\/chatgpt\.com\/(?:g\/(g-p-[0-9a-f]{32})[^\/]*\/)?c\/([0-9a-f-]{20,})$/) || []).slice(1).join('/');
     const sameAddress = s => !!ids(s.url) && ids(s.url) === ids(P.url);
@@ -881,45 +1065,62 @@ STATUS_JS = r"""async (page) => {
 
 STOP_JS = r"""async (page) => {
   const P = __PARAMS__;
-  const out = {reachable: false};
-  const done = (o) => JSON.stringify(Object.assign(out, o));
+  const done = (o) => JSON.stringify(o);
 """ + COMMON_JS + LOAD_LIMIT_JS + r"""
+  const ids = u => (u.match(/^https:\/\/chatgpt\.com\/(?:g\/(g-p-[0-9a-f]{32})[^\/]*\/)?c\/([0-9a-f-]{20,})$/) || []).slice(1).join('/');
+  const target = ids(P.url);
+  const ready = s => s && target && ids(s.url) === target && !s.login && !s.load_error &&
+    s.latest_user_id && s.user > 0 && s.composer === 1 && !s.dialogs.length;
+  const complete = s => ready(s) && s.turn_state === 'complete' && !s.stop && !s.recovering;
+  const stable = (a, b) => complete(a) && complete(b) && a.latest_user_id === b.latest_user_id &&
+    a.reply_length === b.reply_length && a.reply_tail === b.reply_tail;
+  let clicked = false;
+  let reloaded = false;
+  let user = null;
+  let previous = null;
   try {
     await page.goto(P.url, {waitUntil: 'domcontentloaded'});
-    const read = () => page.evaluate(([src]) => (%READ%)(src), [STOP.source]);
-    const ids = (u) => (u.match(/^https:\/\/chatgpt\.com\/g\/(g-p-[0-9a-f]{32})[^\/]*\/c\/([0-9a-f-]{20,})$/) || []).slice(1).join(' ');
-    const reached = (s) => s && ids(s.url) && ids(s.url) === ids(P.url) && !s.login && s.user > 0 && s.composer === 1;
-    let a = null;
-    for (let i = 0; i < 40; i++) {
+    for (let i = 0; i < 55; i++) {
       await sleep(1000);
-      a = await read().catch(() => null);
-      if (a?.load_limited) return done(loadLimit);
-      if (reached(a)) break;
+      const s = await page.evaluate(([src]) => (%READ%)(src), [STOP.source]).catch(() => null);
+      if (s?.load_limited) return done(loadLimit);
+      if (ready(s)) {
+        if (user && user !== s.latest_user_id)
+          return done({ok: false, why: 'the latest user turn changed during stop'});
+        if (stable(previous, s)) {
+          if (!clicked || reloaded) return done({ok: true, stopped: true, clicked});
+          // The click can change the composer before the provider settles. Verify
+          // the same saved turn after reloading the conversation from its address.
+          await page.goto(P.url, {waitUntil: 'domcontentloaded'});
+          reloaded = true;
+          previous = null;
+          continue;
+        }
+        if (!clicked && s.stop === 1) {
+          clicked = await page.evaluate(([url, user, src]) => {
+            // Recheck identity and the control in the same browser operation as the click.
+            const fresh = (%READ%)(src);
+            if (fresh.url !== url || fresh.latest_user_id !== user || fresh.login ||
+                fresh.load_error || fresh.load_limited || fresh.composer !== 1 ||
+                fresh.dialogs.length || fresh.stop !== 1) return false;
+            const form = document.querySelector('form[data-chatgpt-composer]');
+            const button = [...form.querySelectorAll('button')].find(b =>
+              b.getAttribute('data-testid') === 'stop-button' ||
+              /^(stop( generating| responding| streaming)?|(?:生成を|応答を)?停止(?:する)?)$/i.test(b.getAttribute('aria-label') || ''));
+            if (!button || button.disabled || button.getAttribute('aria-disabled') === 'true' ||
+                !button.checkVisibility({visibilityProperty: true, opacityProperty: true})) return false;
+            button.click();
+            return true;
+          }, [s.url, s.latest_user_id, STOP.source]);
+          if (clicked) user = s.latest_user_id;
+        }
+      }
+      previous = s;
     }
-    if (!reached(a)) return done({ok: false, why: 'the recorded conversation did not load'});
-    out.reachable = true;
-    if (!a.stop) {
-      if (a.turn_state === 'in_progress') return done({ok: false, why: 'running turn has no Stop control'});
-      return done({ok: true, stopped: true, already: true});
-    }
-    // Hidden tab: click through the DOM.
-    const clicked = await page.evaluate(([src]) => {
-      const STOP = new RegExp(src, 'i');
-      const form = document.querySelector('form[data-chatgpt-composer]');
-      const b = form && [...form.querySelectorAll('button')].find(b => STOP.test(b.getAttribute('aria-label') || '') || b.getAttribute('data-testid') === 'stop-button');
-      if (!b) return false; b.click(); return true;
-    }, [STOP.source]);
-    let b = null;
-    const stopped = (s) => reached(s) && !s.stop && s.turn_state !== 'in_progress';
-    for (let i = 0; i < 15; i++) {
-      await sleep(1000);
-      b = await read().catch(() => null);
-      if (b?.load_limited) return done({...loadLimit, clicked});
-      if (stopped(b)) break;
-    }
-    return done({ok: true, clicked, stopped: !!stopped(b)});
+    return done({ok: false, clicked, why: clicked ? 'provider stop was not confirmed' :
+      'the recorded turn did not show a usable Stop control or confirmed completion'});
   } catch (e) {
-    return done({ok: false, why: 'error', error: String(e).slice(0, 400)});
+    return done({ok: false, clicked, why: 'provider stop could not be verified'});
   }
 }"""
 
@@ -964,7 +1165,7 @@ def check_load_backoff():
     return None
 
 
-def session(code, wait, browser, before_action=None, *, mode="project"):
+def session(code, wait, browser, before_action=None, *, mode="project", on_checkpoint=None):
     """One browser session: run the code, then close the tab whatever happened. Returns (parsed result or None, error text)."""
     if deferred := check_load_backoff():
         return None, deferred
@@ -1032,17 +1233,33 @@ def session(code, wait, browser, before_action=None, *, mode="project"):
             return None, deferred
         if before_action:
             before_action()
-        r = rpc("tools/call", {"name": "browser_run_code_unsafe", "arguments": {"code": code}}, timeout=wait)
-        if "error" in r:
-            problem = r["error"]["message"]
-        else:
+        deadline = time.monotonic() + wait
+
+        def run_code(source):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None, "browser action deadline expired"
+            r = rpc("tools/call", {"name": "browser_run_code_unsafe", "arguments": {"code": source}}, timeout=remaining)
+            if "error" in r:
+                return None, r["error"]["message"]
             text = "\n".join(c.get("text", "") for c in r["result"].get("content", []))
             m = re.search(r"### Result\n([^\n]+)(?:\n|$)", text)
             if r["result"].get("isError") or not m:
-                problem = text[:600]
-            else:
-                try: result = json.loads(json.loads(m.group(1)))
-                except ValueError: problem = "unreadable result: " + m.group(1)[:300]
+                return None, text[:600]
+            try:
+                return json.loads(json.loads(m.group(1))), None
+            except ValueError:
+                return None, "unreadable result: " + m.group(1)[:300]
+
+        result, problem = run_code(code)
+        if isinstance(result, dict) and "checkpoint" in result:
+            checkpoint = result["checkpoint"]
+            if not on_checkpoint:
+                return None, "unexpected browser locator checkpoint"
+            # Synchronously persist before scheduling any more browser work.
+            on_checkpoint(checkpoint)
+            resume = "async page => (" + code + ")(page, " + json.dumps(checkpoint, ensure_ascii=False) + ")"
+            result, problem = run_code(resume)
         if isinstance(result, dict) and result.get("load_limited") is True:
             try:
                 result["retry_at"] = load_backoff(observed=True)
@@ -1115,14 +1332,15 @@ def preserve_draft(label, kind, text):
     return {"draft_backup": str(backup)}
 
 
-def draft_session(script, params, *, kind, label, pending, browser, mode, wait, dispatch=None, pending_metadata=None):
+def draft_session(script, params, *, kind, label, pending, browser, mode, wait, dispatch=None, pending_metadata=None, on_checkpoint=None):
     def attempt():
         code = script.replace("__PARAMS__", json.dumps(params, ensure_ascii=False))
         def before_action():
             mark_pending(pending, pending_metadata)
             if dispatch:
                 dispatch()
-        return session(code, wait, browser, before_action=before_action, mode=mode)
+        return session(code, wait, browser, before_action=before_action, mode=mode,
+                       **({"on_checkpoint": on_checkpoint} if on_checkpoint else {}))
 
     res, problem = attempt()
     if not res or res.get("sent") is not False or res.get("why") != "preserve composer draft":
@@ -1137,7 +1355,10 @@ def draft_session(script, params, *, kind, label, pending, browser, mode, wait, 
     except (OSError, ValueError):
         return {"ok": False, "sent": False, "why": "the draft could not be saved privately"}, None, {}
     params["savedDraft"] = draft
+    earlier_notices = res.get("notice_texts", [])
     res, problem = attempt()
+    if res is not None and earlier_notices:
+        res["notice_texts"] = earlier_notices + res.get("notice_texts", [])
     return res, problem, artifact
 
 
@@ -1213,23 +1434,65 @@ def submit(a):
     if launch := getattr(a, "launch", None):
         metadata["launch"] = launch
         metadata["prompt_sha256"] = getattr(a, "prompt_sha256", None)
+    dispatch_metadata = metadata | {"submission_dispatch": True, "ok": False, "why": "uncertain", "url": None}
+    checkpoint_url = None
+
+    def save_locator(checkpoint):
+        nonlocal checkpoint_url
+        out = checkpoint["out"]
+        url = out["url"]
+        expected = PROJECT_CONV if a.project else STANDALONE_CONV
+        if out.get("sent") != "clicked" or not expected.fullmatch(url):
+            raise ValueError("invalid submitted conversation checkpoint")
+        if a.project:
+            project = re.fullmatch(r"https://chatgpt\.com/g/(g-p-[0-9a-f]{32})[^/]*/project", checkpoint["projectUrl"])
+            if not project or conversation_identity(url)[0] != project[1]:
+                raise ValueError("submitted conversation checkpoint left its project")
+        saved = json.loads(pending.read_text())
+        if submission_identity(saved) != submission_identity(dispatch_metadata) or saved["message"] != message:
+            raise ValueError("submission checkpoint does not own its pending record")
+        if saved.get("url") and conversation_identity(saved["url"]) != conversation_identity(url):
+            raise ValueError("submission checkpoint changed its conversation")
+        saved["url"] = url
+        if a.project:
+            saved["project_url"] = checkpoint["projectUrl"]
+        saved["clicked_at"] = out["clicked_at"]
+        write_artifact(pending, (json.dumps(saved, ensure_ascii=False) + "\n").encode(), durable=True)
+        checkpoint_url = url
+        metadata.update({key: saved[key] for key in ("project_url", "clicked_at") if key in saved})
+        if launch:
+            # Core is the authority for status, tracking and addressed mail.
+            # An unavailable callback must not erase the local locator; the
+            # terminal result or exact reconciliation can still adopt it.
+            import crew_callbacks
+            try:
+                result = crew_callbacks.call("stream-locator", {"launch": launch, "url": url})
+                if result.get("outcome") != "stream_locator":
+                    raise RuntimeError("locator callback was not acknowledged")
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                print("Could not confirm the Core conversation locator; pending evidence is retained", file=sys.stderr)
+
     code = SUBMIT_JS.replace("%FIND%", FIND_JS).replace("%READ%", READ_JS)
     res, problem, draft_artifact = draft_session(
         code, {"project": a.project, "message": message, "mode": mode},
         kind="submit", label=a.label or "unlabelled", pending=pending, browser=a.browser, mode=mode, wait=240,
         # Persist the exact launch before browser code can click. A killed
         # process remains recoverable even without a submission-ledger result.
-        pending_metadata=metadata | {"submission_dispatch": True, "ok": False, "why": "uncertain", "url": None},
+        pending_metadata=dispatch_metadata, on_checkpoint=save_locator,
     )
     metadata.update(draft_artifact)
     if res and res.get("project_url"):
         metadata["project_url"] = res["project_url"]
     if res is None:
         # The page code did not report back: whether the send happened is unknown unless the link never opened.
-        if isinstance(problem, PreSendFailure):
+        if not checkpoint_url and isinstance(problem, PreSendFailure):
             return say({"ok": False, "sent": False, "why": problem} | draft_artifact)
-        record(dict(metadata, ok=False, why="uncertain", url=None))
-        return say({"ok": False, "why": "uncertain", "url": None, "message_sha256": metadata["message_sha256"]} | draft_artifact)
+        record(dict(metadata, ok=False, why="uncertain", url=checkpoint_url))
+        return say({"ok": False, "why": "uncertain", "url": checkpoint_url, "message_sha256": metadata["message_sha256"]} | draft_artifact)
+    notices = notice_metadata(res)
+    if checkpoint_url and (res.get("sent") is False
+            or conversation_identity(res.get("url")) != conversation_identity(checkpoint_url)):
+        res = {"ok": False, "why": "uncertain", "url": checkpoint_url}
     expected_url = PROJECT_CONV if a.project else STANDALONE_CONV
     selection = res.get("selection") or {}
     verified = mode != "xhigh" or (
@@ -1249,17 +1512,19 @@ def submit(a):
             metadata["meta_requested"] = True
             if res.get("settings_restored") is False:
                 line["warning"] = "previous composer model setting could not be confirmed"
+        elif mode == "project" and selection.get("model") and selection.get("effort"):
+            metadata.update(model=selection["model"], thinking_level=selection["effort"])
         record(metadata | line)
         pending.unlink(missing_ok=True)
-        return say(line)
+        return say(line | notices)
     if res.get("sent") is not False or res.get("ok"):
         record(dict(metadata, ok=False, why="uncertain", url=res.get("url")))
-        return say({"ok": False, "why": "uncertain", "url": res.get("url"), "message_sha256": metadata["message_sha256"]} | draft_artifact)
+        return say({"ok": False, "why": "uncertain", "url": res.get("url"), "message_sha256": metadata["message_sha256"]} | draft_artifact | notices)
     pending.unlink(missing_ok=True)
     refused = {"ok": False, "sent": False, "why": res.get("why", "unknown")} | draft_artifact
     if res.get("settings_restored") is False:
         refused["warning"] = "previous composer model setting could not be confirmed"
-    return say(refused)
+    return say(refused | notices)
 
 
 def record(line, *, readback=False, dispatch=False):
@@ -1351,8 +1616,8 @@ def reconcile(a):
                   "latestSubmission": is_reply, "launchSubmission": not is_reply}
         code = STATUS_JS.replace("%READ%", READ_JS)
         wait = 120
-    elif not is_reply and dispatch.get("project") and not a.url:
-        params = {"project": dispatch["project"], "projectUrl": dispatch.get("project_url"),
+    elif not is_reply and not a.url and (dispatch.get("project") or mode == "xhigh"):
+        params = {"project": dispatch.get("project"), "projectUrl": dispatch.get("project_url"),
                   "submissionPrompt": exact_message}
         code = DISCOVER_JS.replace("%FIND%", FIND_JS).replace("%READ%", READ_JS)
         wait = 300
@@ -1375,7 +1640,8 @@ def reconcile(a):
         other_owner = any(r.get("kind") != "reply" and r.get("sent") is not False
             and (r.get("ok") is True or r.get("why") == "uncertain")
             and conversation_identity(r.get("url")) == identity
-            and submission_identity(r) != submission_identity(dispatch) for r in recorded())
+            and submission_identity(r) != submission_identity(dispatch)
+            for r in recorded() + pending_submissions())
         if other_owner or identity == conversation_identity(getattr(a, "previous_url", None)):
             return say({"ok": False, "uncertain": True, "matches": [url],
                         "message_sha256": message_sha256,
@@ -1420,6 +1686,77 @@ def stream_run(label):
     return artifact_dir(artifact_dir(artifact_dir(STATE, "chatgpt"), "runs"), label)
 
 
+# Plausible English/Japanese provider notice wording, not a provider API
+# contract. A generic limit in a Pro stream does not establish Pro scope.
+_PRO = re.compile(r"(?<![a-z0-9])(?:(?:GPT[- ]?\d+(?:\.\d+)?|\d+(?:\.\d+)?)\s+)?Pro(?![a-z0-9])", re.I)
+_LIMIT = re.compile(r"\blimits?\b|\bquota\b|too many|上限|制限|回数を使い切", re.I)
+_LIMIT_HIT = re.compile(r"reached|\bhit\b|exceed|exhaust|used (?:all|up)|run out|no .* remaining|limit is preventing|too many|達し|超え|使い切|上限です|残り\s*0", re.I)
+_UNAVAILABLE = re.compile(r"unavailable|not (?:currently )?available|isn['’]t available|can(?:not|['’]t) (?:use|access)|利用でき|使用でき|利用不可|使用不可", re.I)
+_PLAN = re.compile(r"upgrade|subscription|\bplan\b|verify|verification|sign in|アップグレード|プラン|契約|本人確認|認証|確認が必要|ログイン", re.I)
+_OTHER_SCOPE = re.compile(r"extra[ -]+high|x[ -]?high|極高|image|画像|upload|ファイル|deep research|音声|voice|\bAPI\b", re.I)
+_DIRECT_PRO = re.compile(r"\bPro(?:\s+(?:model|mode))?\s*(?:の)?\s*(?:(?:usage|message|rate)\s+)?(?:limits?|quota|上限|制限|利用上限|使用上限)|(?:limits?|quota)\s+(?:for|on)\s+(?:GPT[- ]?\d+(?:\.\d+)?\s+)?Pro", re.I)
+_RESET = re.compile(r"reset(?:s|ting)?|try again (?:at|after|on|in)|(?:available(?: again)?|again) (?:at|after|on|in)|until|リセット|再開|再び|再度|まで|後に|以降", re.I)
+_TIME = re.compile(
+    r"\b\d{1,2}:\d{2}(?::\d{2})?(?:\s*[ap]\.?m\.?)?(?!\w)|"
+    r"\b\d{1,2}\s*[ap]\.?m\.?(?!\w)|\b\d{4}-\d{2}-\d{2}\b|"
+    r"\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s+\d{1,2}\b|\b20\d{2}\b|"
+    r"\b\d+\s*(?:minutes?|hours?|days?|seconds?)\b|\b(?:tomorrow|today|midnight|noon)\b|"
+    r"\d+\s*(?:年|月|日|時|分|秒)|明日|今日|正午|深夜|午前|午後", re.I)
+_ZONE = re.compile(r"\b(?:UTC|GMT)(?:[+-]\d{1,2}(?::\d{2})?)?\b|\b(?:JST|PST|PDT|EST|EDT|CET|CEST)\b", re.I)
+_RELATIVE = re.compile(r"\b(?:in|after)\s+(?:(?:about|approximately)\s+)?\d+\s*(?:minutes?|hours?|days?|seconds?)\b|\d+\s*(?:分|時間|日|秒)後|あと\s*\d+\s*(?:分|時間|日|秒)", re.I)
+_UPSELL = re.compile(r"upgrade|アップグレード|subscribe|登録してください|プランを変更", re.I)
+_FEATURE_CONTEXT = re.compile(r"in (?:this|temporary) chat|with (?:canvas|tools|attachments)|not supported|このチャット|一時チャット|対応してい", re.I)
+
+
+def classify_notice(text):
+    """Classify only a visible provider notice; retain the reset clause as read."""
+    clauses = [part.strip() for part in re.split(r"(?<=[.!?])(?<!\b(?:Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\.)\s+|(?<=[。！？])|\n+", text, flags=re.I) if part.strip()]
+    reset = next((part for part in clauses if _RESET.search(part) and _TIME.search(part)), None)
+    pro = None
+    for part in clauses:
+        match = _PRO.search(part)
+        if not match or _UPSELL.search(part):
+            continue
+        explicit_limit = _LIMIT.search(part) and (_LIMIT_HIT.search(part) or reset)
+        direct = _DIRECT_PRO.search(part)
+        if (explicit_limit and (direct or not (_OTHER_SCOPE.search(part) or _PLAN.search(part)))) or (
+            not (_OTHER_SCOPE.search(part) or _PLAN.search(part) or _FEATURE_CONTEXT.search(part))
+            and (_UNAVAILABLE.search(part) or (_RESET.search(part) and _TIME.search(part)))
+        ):
+            pro = match.group()
+            break
+    other = _OTHER_SCOPE.search(text)
+    if pro:
+        kind, scope = "pro_usage_limit", pro
+    elif _PLAN.search(text) and not (_LIMIT_HIT.search(text) or reset):
+        kind, scope = "verification_plan", None
+    elif _LIMIT.search(text) or reset or (other and _UNAVAILABLE.search(text)):
+        kind, scope = "other_provider_limit", other.group() if other else None
+    elif _PLAN.search(text):
+        kind, scope = "verification_plan", None
+    else:
+        kind, scope = "unknown", None
+    relative = bool(reset and _RELATIVE.search(reset))
+    # Key a stable displayed date/time rather than the banner's surrounding
+    # wording; preserve the original reset clause separately for the mail.
+    window = None
+    if reset and not relative:
+        tokens = _TIME.findall(reset) + _ZONE.findall(reset)
+        window = "|".join(sorted(re.sub(r"[\s.]+", "", t).casefold() for t in tokens))
+    return {"kind": kind, "scope": scope, "reset": reset, "text": text,
+            "reset_window": window, "relative_reset": relative}
+
+
+def notice_metadata(result):
+    """Never classify exception strings, local capacity decisions or answer text."""
+    notices = []
+    for item in result.get("notice_texts", []):
+        text = item.get("text")
+        if isinstance(text, str) and text.strip():
+            notices.append(classify_notice(text) | {"observed_at": item.get("observed_at")})
+    return {"provider_notices": notices} if notices else {}
+
+
 def conversation_status(a, *, require_answer=False):
     if not CONV.fullmatch(a.url):
         return {"ok": False, "why": "invalid ChatGPT conversation URL"}
@@ -1457,20 +1794,21 @@ def conversation_status(a, *, require_answer=False):
         if isinstance(problem, (PoolBusy, LoadBackoff)):
             result["skipped"] = True
         return result
+    notices = notice_metadata(res)
     if not res.get("ok"):
-        return {key: res[key] for key in ("ok", "why", "retry_at") if key in res}
+        return {key: res[key] for key in ("ok", "why", "retry_at") if key in res} | notices
     f, s = res["first"], res["second"]
     user_id = s.get("submitted_user_id") if current_reply else s.get("latest_user_id")
     if current_reply:
         expected_id = current_reply.get("readback", {}).get("user_message_id")
         if not user_id or f.get("submitted_user_id") != user_id or (expected_id and user_id != expected_id):
-            return {"ok": False, "why": "the latest owned reply could not be confirmed", "checked": observed_now()}
+            return {"ok": False, "why": "the latest owned reply could not be confirmed", "checked": observed_now()} | notices
     busy, changing = working(f, s, answer_changing=res.get("answer_changing", False))
     result = {"ok": True, "url": a.url, "state": "working" if busy else "stopped", "stop_button": bool(s["stop"]),
               "turn_state": s["turn_state"], "changing": changing, "doing": s["statuses"],
               "last_activity": (s["times"] or [None])[0], "reply_chars": s["reply_length"], "tail": s["reply_tail"],
               "title": s["title"], "notices": s["dialogs"], "recovering": bool(s.get("recovering")),
-              "checked": observed_now(), "user_message_id": user_id}
+              "checked": observed_now(), "user_message_id": user_id} | notices
     complete = not busy and all(
         v["user"] > 0 and v["turn_state"] == "complete" and not v["stop"]
         and not v.get("recovering") and not v["dialogs"] for v in (f, s)
@@ -1481,7 +1819,7 @@ def conversation_status(a, *, require_answer=False):
         why = ("composer is present but no rendered turn or activity evidence was observed"
                if s["composer"] == 1 and not s["user"] and not s["turns"] else
                "turn completion could not be confirmed from two stable rendered readings")
-        return {"ok": False, "why": why, "checked": result["checked"]}
+        return {"ok": False, "why": why, "checked": result["checked"]} | notices
     if result["recovering"]:
         result["why"] = "conversation is recovering; waiting for the complete answer"
     if complete and label and (answer := res.get("answer")):
@@ -1498,7 +1836,7 @@ def conversation_status(a, *, require_answer=False):
         except (OSError, ValueError) as exc:
             result["answer_error"] = str(exc)
     if require_answer and (not result.get("answer_path") or "answer_error" in result):
-        return {"ok": False, "why": result.get("answer_error", "no stable completed assistant reply was observed")}
+        return {"ok": False, "why": result.get("answer_error", "no stable completed assistant reply was observed")} | notices
     # A follow-up has its own exact prompt/ID proof above. Settle that xhigh
     # turn without harvesting META from the original research request.
     if complete and current_reply and mode == "xhigh" and current_reply.get("mode") == "xhigh":
@@ -1532,12 +1870,26 @@ def conversation_mode(url, rows):
 
 
 def stop(a):
-    """Press the stop button of a recorded conversation (used before a stuck stream is continued elsewhere)."""
-    rows = recorded()
-    if not CONV.match(a.url) or a.url not in [r.get("url") for r in rows]:
-        return say({"ok": False, "why": "stop acts only on conversations this script recorded in " + LOG})
+    """Stop the saved provider turn of a closed stream or a recorded conversation."""
+    mode = None
+    if not CONV.fullmatch(a.url):
+        return say({"ok": False, "why": "invalid conversation URL"})
+    if a.close_request:
+        from crew_callbacks import streams
+
+        row = streams().get(a.label, {})
+        closure = row.get("provider_close") or {}
+        if (row.get("state") != "closed" or row.get("url") != a.url
+                or closure.get("request_id") != a.close_request or closure.get("pending") is not True):
+            return say({"ok": False, "why": "closed conversation binding changed"})
+        mode = row.get("mode")
+    else:
+        rows = recorded()
+        if a.url not in [r.get("url") for r in rows]:
+            return say({"ok": False, "why": "stop acts only on conversations this script recorded in " + LOG})
+        mode = conversation_mode(a.url, rows)
     res, problem = session(STOP_JS.replace("%READ%", READ_JS).replace("__PARAMS__", json.dumps({"url": a.url})),
-                           120, a.browser, mode=conversation_mode(a.url, rows))
+                           65, a.browser, mode=mode or conversation_mode(a.url, []))
     if res is None:
         result = {"ok": False, "why": problem}
         if isinstance(problem, PreSendFailure) and not isinstance(problem, PoolBusy):
@@ -1553,25 +1905,37 @@ REPLY_JS = r"""async (page) => {
 """ + COMMON_JS + SAVED_SUBMISSION_JS + r"""
   try {
     const read = () => page.evaluate(([src, message]) => (%READ%)(src, null, message, false, true),
-      [STOP.source, P.message]);
+      [STOP.source, P.message]).then(rememberNotices);
     const reached = s => s && s.url === P.url && !s.login;
     const complete = s => reached(s) && s.user > 0 && s.composer === 1 &&
       s.turn_state === 'complete' && !s.stop && !s.recovering && !s.dialogs.length;
     const changed = (a, b) => a.reply_length !== b.reply_length || a.reply_tail !== b.reply_tail ||
       a.latest_user_id !== b.latest_user_id || JSON.stringify(a.statuses) !== JSON.stringify(b.statuses);
     const active = s => s.stop > 0 || s.turn_state === 'in_progress' || s.recovering;
-    const a = await loadConversation(P.url, read, reached,
+    const hasSubmission = s => s.submitted_user_match || s.submitted_user_id;
+    let a = await loadConversation(P.url, read, reached,
       s => (s.user > 0 && s.composer === 1) || active(s));
     if (a?.load_limited) return done(loadLimit);
     if (!reached(a) || !a.user) return done({ok: false, why: 'the recorded conversation did not load'});
     await sleep(6000);
-    const b = await read();
+    let b = await read();
     if (b.load_limited) return done(loadLimit);
     if (!reached(b)) return done({ok: false, why: 'the conversation changed during the check'});
+    // Like status, allow one settling sample when the saved turn hydrates on
+    // navigation. Require two consecutive completed, unchanged readings; do
+    // not discard evidence of an existing batch or follow a different user.
+    if (!hasSubmission(a) && !hasSubmission(b) && complete(b) &&
+        a.latest_user_id === b.latest_user_id && (!complete(a) || changed(a, b))) {
+      a = b;
+      await sleep(6000);
+      b = await read();
+      if (b.load_limited) return done(loadLimit);
+      if (!reached(b)) return done({ok: false, why: 'the conversation changed during the check'});
+    }
     // A visible exact batch is send evidence, even while that turn is active.
     // Confirm it from this saved document, or retain uncertainty; never release
     // the batch as a pre-send refusal and enqueue the same work again.
-    if (a.submitted_user_match || b.submitted_user_match || a.submitted_user_id || b.submitted_user_id) {
+    if (hasSubmission(a) || hasSubmission(b)) {
       out.sent = 'unknown';
       out.already_submitted = true;
       if (!a.submitted_user_id || a.submitted_user_id !== b.submitted_user_id ||
@@ -1702,13 +2066,14 @@ def reply(a):
             return say({"ok": False, "sent": False, "why": problem, "url": a.url} | draft_artifact)
         dispatch()
         return say({"ok": False, "why": "uncertain", "url": a.url} | draft_artifact)
+    notices = notice_metadata(res)
     if res.get("sent") is False:
         pending.unlink(missing_ok=True)
         if persisted:
             record(metadata | {"ok": False, "sent": False, "reply_result": True,
                                "why": res.get("why") or "turn is still active"})
         return say({key: res[key] for key in ("busy", "why", "already_submitted") if key in res}
-                   | {"ok": False, "sent": False, "url": a.url} | draft_artifact)
+                   | {"ok": False, "sent": False, "url": a.url} | draft_artifact | notices)
     dispatch()
     user_id = res.get("user_message_id")
     if res.get("ok") is True and res.get("sent") is True and res.get("url") == a.url and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", user_id or ""):
@@ -1717,11 +2082,11 @@ def reply(a):
         readback = {"url": a.url, "user_message_id": user_id, "state": activity, "observed_at": observed}
         if not record(metadata | {"ok": True, "sent": True, "reply_result": True,
                                   "readback": readback, "activity": activity} | draft_artifact, readback=True):
-            return say({"ok": False, "why": "uncertain", "url": a.url} | draft_artifact)
+            return say({"ok": False, "why": "uncertain", "url": a.url} | draft_artifact | notices)
         pending.unlink(missing_ok=True)
         return say({"ok": True, "sent": True, "url": a.url, "user_message_id": user_id,
-                    "prompt_sha256": fingerprint, "activity": activity, "observed_at": observed} | draft_artifact)
-    return say({"ok": False, "why": "uncertain", "url": a.url} | draft_artifact)
+                    "prompt_sha256": fingerprint, "activity": activity, "observed_at": observed} | draft_artifact | notices)
+    return say({"ok": False, "why": "uncertain", "url": a.url} | draft_artifact | notices)
 
 
 def operation_lock_identity(a):
@@ -1765,6 +2130,8 @@ def main():
     r.add_argument("--label", required=True); r.add_argument("--message"); r.add_argument("--prompt-sha256")
     r.add_argument("--mode", choices=("project", "xhigh"), default="xhigh")
     k = sub.add_parser("stop"); k.add_argument("--url", required=True)
+    k.add_argument("--label", help=argparse.SUPPRESS)
+    k.add_argument("--close-request", help=argparse.SUPPRESS)
     y = sub.add_parser("reply"); y.add_argument("--url", required=True); y.add_argument("--message", required=True)
     y.add_argument("--label", default="")
     y.add_argument("--launch"); y.add_argument("--prompt-sha256")

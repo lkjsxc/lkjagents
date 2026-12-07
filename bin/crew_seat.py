@@ -1,6 +1,6 @@
 """Shared model selection, provider transport, and context handoff for crew seats."""
 import contextlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import fcntl
 import hashlib
 import json
@@ -27,10 +27,10 @@ if __name__ != "__main__":
 
 DEFAULT_STATE = Path.home() / ".local/state/crew"
 LOCAL_BIN = Path.home() / ".local/bin"
-WORKSPACE = Path.home() / "workspace"
+WORKSPACE = Path(os.environ.get("CREW_WORKSPACE", Path.home() / "workspace"))
 CLAUDE_BACKENDS = {"claude", "claude-api"}
 CLAUDE_API_KEY = Path.home() / ".local/state/crew/secrets/anthropic-api.key"
-CLAUDE_RUNTIME = Path.home() / ".local/share/claude/versions/2.1.330"
+CLAUDE_RUNTIME = Path.home() / ".local/lib/crew/claude-runtime/2.1.330"
 CLAUDE_API_ENV = {"DISABLE_NONESSENTIAL_TRAFFIC": "1", "DISABLE_AUTOUPDATER": "1"}
 
 
@@ -121,6 +121,12 @@ ELIGIBLE_MAIL = """FROM mail m LEFT JOIN task_policy t ON t.id=m.task_id
 UNREAD = ("SELECT m.id " + ELIGIBLE_MAIL +
           " ORDER BY COALESCE(json_extract(m.row,'$.admitted_at'),json_extract(m.row,'$.ts')),m.id LIMIT 1")
 STILL_UNREAD = "SELECT 1 " + ELIGIBLE_MAIL + " AND m.id=?"
+HANDOFF_UNREAD = """SELECT m.id FROM mail m LEFT JOIN task_policy t ON t.id=m.task_id
+ WHERE m.recipient=? AND m.delivery IN ('admitted','passive') AND m.read_at IS NULL
+ AND NOT EXISTS(SELECT 1 FROM meta WHERE key='mail-output:'||m.id)
+ AND (m.task_id IS NULL OR t.mail_eligible)
+ ORDER BY m.delivery,m.rowid"""
+HANDOFF_MAIL_HEADING = "\n\n## Unread inbox mail at handoff\n\n"
 WAKE = {
     "lead": ("[crew] mail waiting: run `crew inbox lead` without a pipe. Run it again only if "
              "the footer reports more unread mail. Then act and end the turn."),
@@ -138,12 +144,13 @@ QUOTA = re.compile(
     r"resource[ _-]*exhausted|too[ _-]+many[ _-]+requests|overload\w*|capacity)\b", re.I)
 AUTH = re.compile(
     r"\b(?:failed to authenticate|oauth[ _-]+session[ _-]+expired|authentication[ _-]+(?:error|failed)|"
-    r"apiKeyHelper script is failing|"
+    r"apiKeyHelper script is failing|login[ _-]+required|not logged in|please (?:log|sign) in|"
+    r"unauthenticated|authorization[ _-]+(?:error|failed)|permission_denied|403[ _:-]+forbidden|"
     r"(?:invalid|revoked)[ _-]+(?:oauth[ _-]+|bearer[ _-]+)?token|"
     r"(?:oauth|access|refresh)[ _-]+token[ _-]+(?:has[ _-]+been[ _-]+|is[ _-]+)?(?:revoked|invalid|expired)|"
     r"invalid[ _-]+api[ _-]+key|401[ _:-]+unauthori[sz]ed|"
     r"(?:http(?:/\d(?:\.\d)?)?(?:\s+(?:error|status))?|api error|status(?:[ _-]*code)?\"?)"
-    r"\s*[:=]?\s*\"?401)\b", re.I)
+    r"\s*[:=]?\s*\"?(?:401|403))\b", re.I)
 BILLING = re.compile(
     r"\b(?:billing[ _-]+(?:error|issue|problem|unavailable)|payment required|"
     r"credit balance is too low|(?:insufficient|exhausted|out of) (?:api )?credits?|"
@@ -179,6 +186,7 @@ class ProviderFailure:
     authentication: bool
     delay: int | float
     billing: bool = False
+    auth_reason: str | None = field(default=None, compare=False)
 
     @property
     def label(self):
@@ -192,8 +200,23 @@ class ProviderFailure:
 
 
 def provider_failure(diagnostic, reset_at=None, *, backend=None):
-    if AUTH.search(diagnostic) or (backend == "claude-api" and "bubblewrap is required" in diagnostic):
+    if backend == "claude-api" and "bubblewrap is required" in diagnostic:
+        # Keep the existing runtime cooldown without claiming a provider login failure.
         return ProviderFailure(True, max(1, environment_int("CREW_SEAT_AUTH_COOLDOWN_SEC", 1800)))
+    if AUTH.search(diagnostic):
+        # Only bounded reason codes cross into Core; provider error text may
+        # contain account details and must stay in the private transcript.
+        reason = "provider_authentication_failed"
+        if re.search(r"\brevoked\b", diagnostic, re.I):
+            reason = "oauth_token_revoked"
+        elif re.search(r"\bexpired\b", diagnostic, re.I):
+            reason = "oauth_token_expired"
+        elif re.search(r"login[ _-]+required|not logged in|please (?:log|sign) in", diagnostic, re.I):
+            reason = "login_required"
+        elif re.search(r"\b403\b|forbidden|authorization|permission_denied", diagnostic, re.I):
+            reason = "provider_authorization_failed"
+        return ProviderFailure(True, max(1, environment_int("CREW_SEAT_AUTH_COOLDOWN_SEC", 1800)),
+                               auth_reason=reason)
     if backend == "claude-api" and BILLING.search(diagnostic):
         return ProviderFailure(False, max(1, environment_int("CREW_SEAT_AUTH_COOLDOWN_SEC", 1800)), billing=True)
     delay = quota_delay(diagnostic, reset_at)
@@ -230,19 +253,25 @@ EFFORTS = ("low", "medium", "high", "xhigh")
 MODES = ("auto", "prefer", "pin")
 
 
+class PolicyReadError(RuntimeError):
+    """A missing/unreadable store or malformed row is not an absent policy."""
+
+
 def read_policy(state, name):
-    """Core's `model-policy:<name>` row, or {} when there is none or the store is unreadable."""
+    """Read Core's policy; only a successful lookup with no row means auto."""
     try:
-        with contextlib.closing(sqlite3.connect(Path(state).joinpath("crew.db").as_uri() + "?mode=ro",
+        with contextlib.closing(sqlite3.connect(Path(state).resolve().joinpath("crew.db").as_uri() + "?mode=ro",
                                                 uri=True, timeout=5)) as connection:
             row = connection.execute("SELECT value FROM meta WHERE key=?", ("model-policy:" + name,)).fetchone()
-    except sqlite3.Error:
-        return {}
+    except sqlite3.Error as error:
+        raise PolicyReadError("model policy storage unavailable") from error
     try:
         value = json.loads(row[0]) if row else {}
-    except ValueError:
-        return {}
-    return value if isinstance(value, dict) else {}
+    except (TypeError, ValueError) as error:
+        raise PolicyReadError("model policy row malformed") from error
+    if not isinstance(value, dict):
+        raise PolicyReadError("model policy row must be an object")
+    return value
 
 
 def model_chain(role, primary=None, policy=None):
@@ -260,6 +289,14 @@ def model_chain(role, primary=None, policy=None):
         if mode == "prefer":
             values = (policy["model"], *values)
     return tuple(dict.fromkeys(Model.parse(value, role) for value in values))
+
+
+def validated_policy(role, primary, policy):
+    chain = model_chain(role, primary, policy)
+    effort = policy.get("effort")
+    if effort is not None and (effort not in EFFORTS or chain[0].backend != "codex"):
+        raise ValueError(f"effort {effort!r} does not apply to {chain[0]}")
+    return chain
 
 
 def atomic_text(path, content):
@@ -433,12 +470,16 @@ def failure_signal(backend, event):
     elif (backend in CLAUDE_BACKENDS and kind == "result"
           and (event.get("is_error") or event.get("subtype") != "success")):
         error = [event.get(key) for key in ("error", "errors", "result", "subtype")]
-    elif backend in CLAUDE_BACKENDS and kind == "assistant" and event.get("error") and not event.get("parent_tool_use_id"):
-        error = [event["error"], (event.get("message") or {}).get("content")]
+    elif (backend in CLAUDE_BACKENDS and kind == "assistant"
+          and (event.get("error") or event.get("isApiErrorMessage") is True)
+          and not event.get("parent_tool_use_id")):
+        error = [event.get("error"), (event.get("message") or {}).get("content")]
     elif kind in {"error", "turn.failed"}:
         error = event.get("error") or event.get("message")
     else:
         return None
+    if backend == "codex" and isinstance(error, dict) and error.get("codexErrorInfo") == "unauthorized":
+        return provider_failure(failure_text(error) + " authentication_failed", reset_at, backend=backend)
     return provider_failure(failure_text(error), reset_at, backend=backend)
 
 
@@ -579,6 +620,19 @@ class Backend:
             if lane == "closed":
                 closed.add(value)
             elif lane == "event":
+                kind = value.get("type")
+                step = value.get("step_update") or {}
+                confirmed = (
+                    self.model.backend == "agy" and value.get("event") == "step_update"
+                    and (step.get("step_type") == "agent_response" or
+                         step.get("step_type") == "tool" and step.get("state") == "ACTIVE")
+                    or self.model.backend == "codex" and kind in ("turn.started", "item.started", "item.completed")
+                    or self.model.backend in CLAUDE_BACKENDS and self.input_acknowledged
+                )
+                if confirmed:
+                    observe_holder = getattr(self.seat, "observe_holder", None)
+                    if observe_holder is not None:
+                        observe_holder("running", confirm=True)
                 usage = context_tokens(self.model.backend, value, usage_seen)
                 if usage is not None:
                     self.context = usage
@@ -609,6 +663,10 @@ class Backend:
                     deadline = min(deadline, time.monotonic() + .1)
             if time.monotonic() >= deadline:
                 break
+        if (failed is None and self.diagnostic is None and len(closed) < 2
+                and self.process is not None and time.monotonic() >= deadline):
+            # Local deadline evidence, not a provider terminal receipt.
+            return {"status": "PROVIDER_TIMEOUT", "error": f"turn exceeded {self.seat.timeout}s"}
         return failed
 
     def send(self, value):
@@ -707,6 +765,9 @@ class ClaudeBackend(Backend):
                     and (self.input_session is None or session == self.input_session)):
                 self.input_session = session
                 self.input_acknowledged = True
+                observe_holder = getattr(self.seat, "observe_holder", None)
+                if observe_holder is not None:
+                    observe_holder("running", confirm=True)
             return False
         if kind == "result":
             if event.get("parent_tool_use_id") or (self.input_session and session != self.input_session):
@@ -828,14 +889,18 @@ class NativeSeat:
         self.stop = threading.Event()
         self.sent_path = control / "handoff-notices.json"
         self.last_marker = None
+        self.handoff_ready = False
 
     def read_policy(self):
         """A native unit cannot change its own model; a different policy model waits for the next generation."""
         if not (self.state and self.name):
             return
-        policy = read_policy(self.state, self.name)
         try:
-            self.chain = model_chain(self.role, policy=policy)
+            policy = read_policy(self.state, self.name)
+        except PolicyReadError:
+            return  # Preserve the last known advice; this is not a policy removal.
+        try:
+            self.chain = validated_policy(self.role, None, policy)
         except (KeyError, TypeError, ValueError):
             self.chain, self.requested = model_chain(self.role), None
             return
@@ -881,13 +946,27 @@ class NativeSeat:
         except FileNotFoundError:
             return None
 
+    def record_unread_mail(self):
+        db = (Path(self.state) / "crew.db").as_uri() + "?mode=ro"
+        with contextlib.closing(sqlite3.connect(db, uri=True, timeout=.25)) as connection:
+            ids = [mid for mid, in connection.execute(HANDOFF_UNREAD, (self.name,))]
+        notes = self.notes.read_text() if self.notes.exists() else ""
+        previous, marker, contents = notes.rpartition(HANDOFF_MAIL_HEADING)
+        if marker and contents.startswith("    [") and len(contents.splitlines()) == 1:
+            notes = previous
+        atomic_text(self.notes, notes.rstrip("\n") + HANDOFF_MAIL_HEADING + "    " + json.dumps(ids) + "\n")
+
     def finish(self, native, boundary, status, emit):
         failure, self.diagnostic = self.diagnostic, None
         unavailable = failure is not None and status != "completed"
-        if unavailable and self.model.backend == "claude" and failure.authentication:
-            # The isolated process may have cached a revoked login. Only the
-            # host usage probe can establish an account-wide subscription refusal.
-            emit("claude_auth_local", reason="native_claude_auth_local", boundary=boundary)
+        if unavailable and failure.authentication and failure.auth_reason:
+            # Core owns the one waking notice for native auth failures. Keep
+            # the existing cooldown policy, but not the separate quota notice.
+            if self.model.backend == "claude":
+                # Only the host usage probe can establish an account-wide refusal.
+                emit("claude_auth_local", reason="native_claude_auth_local", boundary=boundary)
+            elif self.cooldowns:
+                self.cooldowns.record(self.model, failure.delay, authentication=True)
             return failure
         marker = self.marker_stamp()
         if marker == self.last_marker:
@@ -896,6 +975,12 @@ class NativeSeat:
             return
         kind = "quota_limit" if unavailable else "seat_handoff"
         values = {}
+        worker_handoff = kind == "seat_handoff" and self.name not in (None, "lead", "concierge")
+        if worker_handoff and self.state:
+            try:
+                self.record_unread_mail()
+            except (OSError, sqlite3.Error, ValueError):
+                values["notes_status"] = "unread_mail_snapshot_unavailable"
         if unavailable and self.cooldowns:
             values["cooldown_until"] = self.cooldowns.record(
                 self.model, failure.delay, authentication=failure.account_wide)
@@ -911,14 +996,25 @@ class NativeSeat:
         if self.cooldowns and self.name not in (None, "lead", "concierge") and (unavailable or self.notes.is_file()):
             mail_id = "seat-handoff-" + hashlib.sha256(f"{native}/{boundary}/{kind}".encode()).hexdigest()
             detail = failure.label.capitalize() if unavailable else "Handoff ready"
-            text = (f"[{self.name}] {detail} on {self.model}. "
-                    f"Recommended next {fallback or 'after cooldown reset'}.\n"
-                    f"To reuse this name, wait for `crew close {self.name}` to succeed before spawning. "
-                    "Core applies the model policy to the next generation.\n"
-                    f"Original brief {self.brief or 'unavailable'}. Handoff notes {self.notes}.")
+            lines = [f"[{self.name}] {detail} on {self.model}."]
+            if fallback:
+                lines.append(f"Recommended next model {fallback}.")
+            if unavailable:
+                if not fallback and values.get("cooldown_until", 0) > time.time():
+                    lines.append("The current model is on cooldown.")
+                if self.model.backend == "claude":
+                    lines.append("This generation can resume in place when its cooldown expires; no close is required.")
+                else:
+                    lines.append(f"To reuse this name, wait for `crew close {self.name}` to succeed before spawning.")
+            else:
+                lines.append("Core can continue this assignment in a fresh generation when actionable mail is waiting.")
+            lines.append(f"Original brief {self.brief or 'unavailable'}. Handoff notes {self.notes}.")
+            text = "\n".join(lines)
             values["notice"] = {"id": mail_id, "text": text}
         emit(kind, reason="native_" + kind, boundary=boundary, backend=self.model.backend, model=self.model.name,
              recommended=fallback, marker_stamp=marker, **self.metadata(), **values)
+        if worker_handoff:
+            self.handoff_ready = True
         if marker and self.marker_stamp() == marker:
             self.last_marker = marker
             self.marker.unlink(missing_ok=True)
@@ -929,6 +1025,8 @@ class NativeSeat:
         for event in history:
             if event.get("native_id") == native and event.get("marker_stamp"):
                 self.last_marker = event["marker_stamp"]
+                if event.get("kind") == "seat_handoff" and self.name not in (None, "lead", "concierge"):
+                    self.handoff_ready = True
         if not self.cooldowns or not self.name or self.name in {"lead", "concierge"}:
             return
         for event in history:
@@ -952,8 +1050,60 @@ class NativeSeat:
                 self.notices.put(mail)
 
 
+def holder_process_identity():
+    # Linux /proc stat field 22 is the process start tick, independent of PID reuse.
+    # The comm field may contain spaces or parentheses.
+    try:
+        ticks = int(Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()[19])
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    except (OSError, ValueError, IndexError):
+        ticks, boot = None, None
+    return {"pid": os.getpid(), "process_start_ticks": ticks, "boot_id": boot}
+
+
+class HolderObservation:
+    """Best-effort, private read-side evidence; never controls delivery or routing."""
+    def __init__(self, home, interval, *, started=None):
+        self.path = home / "holder-observation.json"
+        self.interval = max(1.0, min(15.0, interval))
+        self.lock = threading.Lock()
+        self.done = threading.Event()
+        self.started = time.time() if started is None else started
+        self.identity = holder_process_identity()
+        self.state, self.since = "idle", time.time()
+        self.thread = threading.Thread(target=self.loop, daemon=True)
+        self.publish()
+        self.thread.start()
+
+    def publish(self):
+        try:
+            write_json(self.path, {"version": 1, "state": self.state, "since": self.since,
+                                   "started": self.started, **self.identity,
+                                   "heartbeat": time.time(), "interval_seconds": self.interval})
+        except OSError:
+            pass  # Telemetry failure cannot abort an input or mail transition.
+
+    def loop(self):
+        while not self.done.wait(self.interval):
+            with self.lock:
+                self.publish()
+
+    def set(self, state, *, confirm=False):
+        with self.lock:
+            if confirm and self.state != "dispatch":
+                return
+            if self.state != state:
+                self.state, self.since = state, time.time()
+                self.publish()
+
+    def close(self):
+        self.done.set()
+        self.thread.join()
+        self.set("stopped")
+
+
 class SeatRunner:
-    def __init__(self, role, *, name=None, cwd=WORKSPACE, home=None, primary=None, account=False):
+    def __init__(self, role, *, name=None, cwd=WORKSPACE, home=None, primary=None, account=False, parent=None):
         self.role = role
         self.account = account
         self.meter_failed = False
@@ -962,14 +1112,16 @@ class SeatRunner:
         self.worker = role.startswith("worker:")
         prefix = "CREW_" + ("WORKER" if self.worker else role.upper())
         self.spawn_primary = primary
-        self.chain = model_chain(role, primary)
-        self.primary = self.chain[0]
-        self.mode, self.effort, self.revision, self.policy_error = "auto", None, 0, None
+        self.started = time.time()
+        self.chain, self.primary = (), None
+        self.mode, self.effort, self.revision, self.policy_error = "auto", None, None, None
+        self.policy_read_failed = False
         default_home = {"lead": "lead-agy", "concierge": "concierge-claude"}.get(role)
         self.home = Path(home or os.environ.get(prefix + "_HOME", self.state / (default_home or self.name))).resolve()
         self.home.mkdir(mode=0o700, parents=True, exist_ok=True)
         notes = self.home / "handoff-notes.md" if self.worker else self.state / f"{role}-notes.md"
         self.notes = Path(os.environ.get(prefix + "_NOTES_PATH", notes)).resolve()
+        self.owner_direction = self.state / crew_lead.OWNER_DIRECTION_FILE
         self.marker = self.home / "handoff-ready"
         self.cwd = cwd
         self.poll = max(.01, float(os.environ.get(prefix + "_POLL_SEC", {"lead": 15, "concierge": 2}.get(role, 2))))
@@ -977,10 +1129,12 @@ class SeatRunner:
         self.soft = 0 if role == "lead" else max(0, environment_int(prefix + "_SOFT_REFRESH_TOKENS", 0))
         self.hard = 0 if role == "lead" else max(0, environment_int(prefix + "_REFRESH_TOKENS", 0))
         self.maximum = max(0, environment_int(prefix + "_CONTEXT_MAX_TOKENS", self.hard))
+        if parent is None:
+            parent = "concierge" if role == "lead" else "lead"
         self.environment = {
             "HOME": "/home/agent", "USER": "agent", "LOGNAME": "agent", "LANG": "C.UTF-8", "TERM": "xterm-256color",
             "PATH": "/home/agent/.local/bin:/home/agent/.cargo/bin:/usr/local/bin:/usr/bin:/bin",
-            "CREW_NAME": self.name, "CREW_PARENT": "concierge" if role == "lead" else "lead",
+            "CREW_NAME": self.name, "CREW_PARENT": parent,
             "CREW_STATE": str(self.state), "CREW_NOTES_PATH": str(self.notes), "CREW_HANDOFF_MARKER": str(self.marker),
         }
         if role == "concierge":
@@ -991,17 +1145,19 @@ class SeatRunner:
         self.cooldowns = Cooldowns(self.state)
         self.model_state = self.home / "model-state.json"
         self.saved = read_json(self.model_state)
-        self.digest_seq = self.saved.get("digest_seq", 0)
-        self.rotation_session = self.saved.get("rotation_session")
+        # The older rotation_session field meant merely "offered", not success.
+        self.rotation_session = self.saved.get("rotation_notes_session")
         self.last_quota = self.saved.get("last_quota")
         self.pending_quota = self.saved.get("pending_quota")
         self.failover_reason = self.saved.get("failover_reason")
-        self.apply_policy(announce=False)
+        self.apply_policy(announce=False, initial=True)
         self.current = next((model for model in self.chain if str(model) == self.saved.get("active")), None)
         self.waiting = self.saved.get("waiting", False)
         self.outbox = self.saved.get("outbox", [])
         self.retry_notice = 0
         self.agent = None
+        self.holder_observation = None
+        self.last_turn_result = None
         self.failures = self.stuck = 0
         self.alerted = 0
         self.stuck_mail = None
@@ -1026,8 +1182,7 @@ class SeatRunner:
             self.log("crew notification failed")
 
     def send_notice(self, text, identity):
-        recipient = "concierge" if self.role == "lead" else "lead"
-        return notify(self.environment, recipient, f"[{self.name}] {text}", identity)
+        return notify(self.environment, self.environment["CREW_PARENT"], f"[{self.name}] {text}", identity)
 
     def flush_notices(self):
         if not self.outbox or time.monotonic() < self.retry_notice:
@@ -1044,12 +1199,20 @@ class SeatRunner:
     def owner(self):
         with (self.home / "holder.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.holder_observation = HolderObservation(self.home, self.poll, started=self.started)
             try:
                 if self.pending_quota:
                     self.settle_cooldown()
                 yield
             finally:
+                if self.holder_observation is not None:
+                    self.holder_observation.close()
+                    self.holder_observation = None
                 self.stop()
+
+    def observe_holder(self, state, *, confirm=False):
+        if self.holder_observation is not None:
+            self.holder_observation.set(state, confirm=confirm)
 
     def store(self, sql, *params):
         with contextlib.closing(sqlite3.connect(self.state.joinpath("crew.db").as_uri() + "?mode=ro",
@@ -1190,7 +1353,7 @@ class SeatRunner:
                       "pending_quota": self.pending_quota,
                       "context_tokens": context, "turn": turn}
         if self.role == "lead":
-            self.saved.update(digest_seq=self.digest_seq, rotation_session=self.rotation_session,
+            self.saved.update(rotation_notes_session=self.rotation_session,
                               context_window=window, context_seen=context_seen)
         write_json(self.model_state, self.saved)
 
@@ -1249,19 +1412,35 @@ class SeatRunner:
         self.handoff_log(detail)
         self.flush_notices()
 
-    def apply_policy(self, announce=True):
+    def apply_policy(self, announce=True, *, initial=False):
         """Adopt a new Core policy revision. Runs only between turns."""
-        policy = read_policy(self.state, self.name)
-        revision = policy.get("revision", 0) if isinstance(policy.get("revision", 0), int) else 0
-        if revision == self.revision:
+        try:
+            policy = read_policy(self.state, self.name)
+        except PolicyReadError as error:
+            if initial:
+                raise
+            # A failed read must not reset a previously applied pin to auto.
+            if not self.policy_read_failed or self.policy_error != str(error):
+                self.policy_read_failed, self.policy_error = True, str(error)
+                self.log(self.policy_error)
+                if announce:
+                    self.persist()
             return False
+        revision = policy.get("revision", 0) if isinstance(policy.get("revision", 0), int) else 0
+        if revision == self.revision and not self.policy_read_failed and not initial:
+            return False
+        self.policy_read_failed = False
         self.revision = revision
         try:
-            chain = model_chain(self.role, self.spawn_primary, policy)
-            effort = policy.get("effort")
-            if effort is not None and (effort not in EFFORTS or chain[0].backend != "codex"):
-                raise ValueError(f"effort {effort!r} does not apply to {chain[0]}")
+            chain = validated_policy(self.role, self.spawn_primary, policy)
         except (KeyError, TypeError, ValueError) as error:
+            if initial:
+                if self.worker:
+                    raise
+                # Long-lived lead/concierge preserve the existing invalid-policy
+                # refusal behavior; a new detached worker has no prior authority.
+                self.chain = model_chain(self.role, self.spawn_primary)
+                self.primary = self.chain[0]
             self.policy_error = str(error)[:200]
             self.log(f"model policy revision {revision} refused ({self.policy_error})")
             if announce:
@@ -1290,9 +1469,11 @@ class SeatRunner:
             selection = select_models(self.chain, cooldowns, self.state, now=now)
             available = selection.eligible
             if not available:
+                self.observe_holder("waiting")
                 self.select(None, selection.waiting_until, selection.reason)
                 delay = selection.waiting_until - time.time()
                 return max(.01, min(delay, self.poll, 10 if self.outbox else self.poll))
+            self.observe_holder("idle")
             target = available[0]
             returning = self.current in available and self.current != target and target == self.primary
             if self.current in available and not (returning and (changed or allow_return)):
@@ -1339,11 +1520,32 @@ class SeatRunner:
         return text + "\n\n" + line
 
     def fresh(self, text):
+        parts = [text]
+        if self.role in ("lead", "concierge") and self.owner_direction.is_file():
+            read_error = False
+            try:
+                owner_block = crew_lead.format_owner_direction(self.owner_direction)
+            except OSError:
+                self.log("owner direction could not be read")
+                owner_block = None
+                read_error = True
+            if owner_block is not None and owner_block not in text:
+                parts.append(owner_block)
+            if owner_block is not None or read_error:
+                parts.append(
+                    f"Before acting, read and prioritize the canonical standing owner direction at "
+                    f"{self.owner_direction} first; it overrides any conflicting or stale line in "
+                    f"{self.notes} or other handoff notes."
+                )
         if self.notes.is_file():
-            return text + f"\n\nBefore acting, read the current handoff notes at {self.notes}."
-        return text
+            parts.append(f"Before acting, read the current handoff notes at {self.notes}.")
+        return "\n\n".join(parts)
 
     def refresh(self):
+        if self.role in ("lead", "concierge"):
+            return (f"[crew] REFRESH: keep active state and the next step in {self.notes} (at most 80 lines), "
+                    f"and keep standing owner decisions in {self.owner_direction} (replacing affected entries "
+                    "rather than leaving competing lines). Then end the turn so the next session can continue.")
         return (f"[crew] REFRESH: update {self.notes} with current state and the next step (at most 80 lines). "
                 "Then end the turn so the next session can continue.")
 
@@ -1360,17 +1562,20 @@ class SeatRunner:
         reason = ProviderFailure(authentication, 0, billing).label
         self.handoff_log(f"{claim['phase']} {reason} on {claim['model']} until {int(until)}")
 
-    def turn(self, text, phase, digest="", digest_seq=None):
+    def turn(self, text, phase):
         agent = self.open_agent()
-        prompt = self.prompt(digest + text)
+        prompt = self.prompt(text)
         observation = None
         if self.role == "lead":
             previous = agent.context if agent.context_seen else None
-            observation = crew_lead.TurnUsage(self.current, phase, prompt, digest, previous, agent.turns + 1)
+            observation = crew_lead.TurnUsage(self.current, phase, prompt, previous, agent.turns + 1)
         result = None
+        self.observe_holder("dispatch")
         try:
             result = agent.turn(prompt, phase, observation)
+            self.last_turn_result = result
         finally:
+            self.observe_holder("idle")
             if observation is not None:
                 status = "success" if agent.ok(result) else "incomplete"
                 data = observation.record(agent.identity, agent.context, agent.window, status)
@@ -1388,8 +1593,6 @@ class SeatRunner:
         if agent.ok(result):
             if agent.identity:
                 atomic_text(self.home / agent.session_file, agent.identity + "\n")
-            if digest_seq is not None:
-                self.digest_seq = digest_seq
             self.persist()
             self.failures = 0
             self.warned = (0, self.warned[1])
@@ -1438,19 +1641,19 @@ class SeatRunner:
         except sqlite3.Error:
             return False
         if not offered:
-            self.rotation_session = agent.identity
+            identity = agent.identity
+            had_marker = self.marker.exists()
+            outcome, _ = self.turn("[crew] ROTATE SOON. " + self.refresh(), "rotation notes")
+            if outcome != "success" or self.agent is None or self.agent.identity != identity:
+                # A marker emitted during an incomplete notes turn is not proof.
+                if not had_marker:
+                    self.marker.unlink(missing_ok=True)
+                return False
+            self.rotation_session = identity
             self.persist()
-            self.turn("[crew] ROTATE SOON. " + self.refresh(), "rotation notes")
             return True
         self.rotate("quiet lead conversation refresh")
         return True
-
-    def lead_digest(self):
-        try:
-            return crew_lead.pending_digest(self.state / "crew.db", self.digest_seq)
-        except sqlite3.Error:
-            self.log("lead FYI digest could not be read")
-            return "", self.digest_seq
 
     def holder(self):
         with self.owner():
@@ -1470,12 +1673,17 @@ class SeatRunner:
                     bootstrap = (self.home / "bootstrap.md").read_text()
                     if self.role == "lead":
                         try:
-                            bootstrap = crew_lead.seed(self.state / "crew.db", self.notes, bootstrap)
+                            bootstrap = crew_lead.seed(
+                                self.state / "crew.db", self.notes, bootstrap, self.owner_direction,
+                                workspace=self.cwd,
+                            )
                         except (OSError, sqlite3.Error):
                             self.log("lead conversation seed could not be read")
                             time.sleep(self.poll)
                             continue
-                    result, _ = self.turn(self.fresh(bootstrap), "bootstrap")
+                    else:
+                        bootstrap = self.fresh(bootstrap)
+                    result, _ = self.turn(bootstrap, "bootstrap")
                     if result == "success":
                         if self.agent.identity or self.marker.exists():
                             result = self.finish_turn(hard=False)
@@ -1486,8 +1694,7 @@ class SeatRunner:
                     if result in ("unavailable", "rotated"):
                         continue
                 elif before:
-                    digest, cursor = self.lead_digest() if self.role == "lead" else ("", None)
-                    result, _ = self.turn(WAKE[self.role], "wake", digest, cursor)
+                    result, _ = self.turn(WAKE[self.role], "wake")
                     if result == "success":
                         result = self.finish_turn()
                         self.record_wake(before[0])
@@ -1532,9 +1739,11 @@ class SeatRunner:
             print(result_text)
             return 0 if agent.ok(result) else 1
 
-    def worker_task(self, brief):
+    def worker_task(self, brief, *, initialized=None):
         prompt = brief.read_text()
         with self.owner():
+            if initialized is not None:
+                initialized()
             while True:
                 wait = self.ready()
                 if wait:
@@ -1543,6 +1752,8 @@ class SeatRunner:
                 outcome, result = self.turn(self.fresh(prompt), "worker")
                 if outcome == "success":
                     outcome = self.finish_turn()
+                    if outcome not in ("success", "rotated"):
+                        result = self.last_turn_result
                 if outcome == "rotated":
                     prompt = (f"Continue your assignment from the handoff notes. "
                               f"The original brief is at {brief}.")
@@ -1554,11 +1765,17 @@ class SeatRunner:
                     return (outcome == "success", result)
 
 
+class HolderStopped(SystemExit):
+    def __init__(self, number):
+        super().__init__(0)
+        self.number = number
+
+
 def install_signals():
     signal.signal(signal.SIGCHLD, signal.SIG_DFL)
 
-    def stopped(_number, _frame):
-        raise SystemExit(0)
+    def stopped(number, _frame):
+        raise HolderStopped(number)
 
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, stopped)

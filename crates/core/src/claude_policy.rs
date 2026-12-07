@@ -1,4 +1,4 @@
-//! Owner #4473: pace the independent subscription buckets before Claude work.
+//! Model selection from included provider capacity.
 //! The provider seam observes usage; this module alone chooses the crew model.
 use serde_json::{Value, json};
 

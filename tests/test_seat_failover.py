@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import runpy
 import select
 import signal
 import sqlite3
@@ -66,7 +67,7 @@ def emit(value):
 def turn(prompt, input_uuid=None):
     if "REFRESH:" in prompt:
         phase = "refresh"
-    elif prompt.startswith(("[crew] mail waiting:", "[crew] FYI digest\n")):
+    elif prompt.startswith("[crew] mail waiting:"):
         phase = "wake"
     elif prompt.startswith("BOOTSTRAP"):
         phase = "bootstrap"
@@ -89,6 +90,12 @@ def turn(prompt, input_uuid=None):
         emit({"type": "user", "uuid": input_uuid, "session_id": identity, "isReplay": True,
               "parent_tool_use_id": None, "message": {"role": "user", "content": prompt}})
     error = action.get("error") or action.get("quota")
+    if action.get("hang"):
+        time.sleep(60)
+    if action.get("exit_without_result"):
+        sys.exit(1)
+    if command := action.get("crew_command"):
+        subprocess.check_output([os.environ["CREW_SEAT_CREW_BIN"], *command])
     if (phase == "refresh" and not error) or action.get("marker"):
         notes.write_text("Current state: fixture only. Next step: continue.\n")
     if action.get("marker"):
@@ -170,7 +177,10 @@ class SeatFixture(unittest.TestCase):
         self.root = Path(self.enterContext(TemporaryDirectory()))
         self.state = self.root / "state"
         self.state.mkdir()
-        self.env = {"CREW_STATE": str(self.state), "CREW_LEAD_POLL_SEC": ".05",
+        workspace = self.root / "workspace"
+        workspace.mkdir()
+        self.env = {"HOME": str(self.root), "CREW_WORKSPACE": str(workspace),
+                    "CREW_STATE": str(self.state), "CREW_LEAD_POLL_SEC": ".05",
                     "CREW_CONCIERGE_POLL_SEC": ".05", "CREW_SEAT_MIN_COOLDOWN_SEC": "1",
                     "CREW_SEAT_TURN_TIMEOUT_SEC": "5", "PATH": "/usr/local/bin:/usr/bin:/bin"}
         for binary in ("agy", "claude", "codex", "crew"):
@@ -474,7 +484,7 @@ class SeatFixture(unittest.TestCase):
         with patch.multiple(seat, owner=Mock(side_effect=nullcontext), ready=Mock(return_value=0),
                             held=Mock(return_value=False), open_agent=Mock(return_value=Mock(identity="fixture")),
                             turn=Mock(side_effect=wake), finish_turn=Mock(return_value="success"),
-                            lead_digest=Mock(return_value=("", None)), quiet_lead_rotation=Mock(return_value=False),
+                            quiet_lead_rotation=Mock(return_value=False),
                             tell=Mock(side_effect=lambda text: notices.append(text))), \
                 patch.object(crew_seat.time, "time", side_effect=lambda: clock), \
                 patch.object(crew_seat.time, "sleep", side_effect=sleep):
@@ -572,12 +582,16 @@ class SeatFixture(unittest.TestCase):
         self.assertEqual(len(self.notices("concierge")), 2)
         self.assertIn("returned to primary", self.notices("concierge")[-1][-1])
 
-    def detached(self, name, requested_model):
+    def launch_detached(self, name, requested_model, *, parent=None, env=None, check=True):
         brief = self.root / "brief.md"
         brief.write_text("Run the fixture task.")
-        launch = subprocess.run([str(BIN / "agy-worker"), name, requested_model,
-                                 str(self.root), str(brief)], env=self.env, capture_output=True, text=True,
-                                timeout=5, check=True)
+        args = [str(BIN / "agy-worker"), name, requested_model, str(self.root), str(brief)]
+        if parent is not None:
+            args.extend(["--parent", parent])
+        launch = subprocess.run(args, env={**self.env, **(env or {})},
+                                capture_output=True, text=True, timeout=15, check=check)
+        if not check:
+            return launch
         worker = json.loads(launch.stdout)
         home = Path(worker["dir"])
         try:
@@ -587,6 +601,10 @@ class SeatFixture(unittest.TestCase):
         if pidfd is not None:
             self.addCleanup(os.close, pidfd)
             self.addCleanup(self.stop_detached, pidfd)
+        return home, pidfd
+
+    def detached(self, name, requested_model, *, parent=None, env=None):
+        home, pidfd = self.launch_detached(name, requested_model, parent=parent, env=env)
         status = home / "status.json"
 
         def done():
@@ -611,6 +629,197 @@ class SeatFixture(unittest.TestCase):
             if select.select([pidfd], [], [], 5)[0]:
                 return
         raise RuntimeError("could not stop detached fixture worker")
+
+    def test_detached_startup_ack_uses_same_pinned_policy_as_constructor(self):
+        self.policy("pinned", "pin", CLAUDE_OPUS)
+        home, final = self.detached("pinned", "agy:claude-fable-5")
+        self.assertEqual(final["state"], "done")
+        self.assertEqual(final["backend"], "claude")
+        self.assertIn("initialized_at", final)
+        self.assertEqual([r["model"] for r in self.trace("pinned")], [CLAUDE_OPUS])
+        sample = json.loads((home / "holder-observation.json").read_text())
+        self.assertEqual(sample["pid"], final["pid"])
+        self.assertEqual(sample["process_start_ticks"], final["process_start_ticks"])
+        self.assertEqual(sample["boot_id"], final["boot_id"])
+
+    def test_detached_terminal_notices_go_only_to_the_parent(self):
+        core = self.real_store()
+        cli(self.state, "spawn", "manager", "--parent", "lead", "--cwd", self.root,
+            "--task", "Run the fixture task.", env={"CREW_NAME": "lead"})
+        for name, caller, override, parent, state in (
+            ("seat-done", "manager", None, "manager", "done"),
+            ("seat-failed", "manager", None, "manager", "failed"),
+            ("lead-done", "lead", None, "lead", "done"),
+            ("lead-failed", "lead", None, "lead", "failed"),
+            ("override", "lead", "manager", "manager", "done"),
+            ("no-caller", None, None, "lead", "done"),
+        ):
+            with self.subTest(name=name):
+                self.policy(name, "pin", AGY_OPUS)
+                if state == "failed":
+                    self.plan((f"{name}/{AGY_OPUS}/worker", [{"error": "404 model not found"}]))
+                env = {"CREW_SEAT_CREW_BIN": str(BINARY)}
+                if caller is not None:
+                    env["CREW_NAME"] = caller
+                home, final = self.detached(name, AGY_OPUS, parent=override, env=env)
+                self.assertEqual(final["state"], state)
+                self.assertEqual(core.sql(
+                    "SELECT recipient, delivery, json_extract(row,'$.text') FROM mail "
+                    "WHERE id LIKE 'seat-notice-%' AND json_extract(row,'$.from')=?", (name,)),
+                    [(parent, "admitted", f"[{name}] Worker {state} ({final['result_status']}). "
+                      f"See {home}/transcript.log.")])
+
+    def test_detached_success_skips_fallback_notice_after_reporting_to_its_parent(self):
+        core = self.real_store()
+        env = {"CREW_NAME": "manager", "CREW_SEAT_CREW_BIN": str(BINARY)}
+        for name, command, expected in (
+            ("reported", ["done", "Fixture finished."], [("manager", 0)]),
+            ("reported-elsewhere", ["send", "lead", "Fixture update."], [("lead", 0), ("manager", 1)]),
+        ):
+            with self.subTest(name=name):
+                self.policy(name, "pin", AGY_OPUS)
+                self.plan((f"{name}/{AGY_OPUS}/worker", [{"crew_command": command}]))
+                _, final = self.detached(name, AGY_OPUS, env=env)
+                self.assertEqual(final["state"], "done")
+                self.assertEqual(core.sql(
+                    "SELECT recipient, id LIKE 'seat-notice-%' FROM mail "
+                    "WHERE json_extract(row,'$.from')=? ORDER BY rowid", (name,)), expected)
+
+    def test_detached_initialization_failure_is_retained_and_name_not_reused(self):
+        launch = self.launch_detached("bad-init", AGY_OPUS, env={"CREW_WORKER_POLL_SEC": "invalid"}, check=False)
+        self.assertNotEqual(launch.returncode, 0)
+        home = self.state / "agy-workers" / "bad-init"
+        path = home / "status.json"
+        status = json.loads(path.read_text())
+        self.assertEqual((status["state"], status["result_status"]), ("failed", "INITIALIZATION_FAILED"))
+        self.assertIn("invalid", status["error"])
+        self.assertNotIn("initialized_at", status)
+        before = path.read_bytes()
+        again = self.launch_detached("bad-init", AGY_OPUS, check=False)
+        self.assertNotEqual(again.returncode, 0)
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(self.trace("bad-init"), [])
+
+    def test_missing_ack_preserves_uncertain_start_without_relaunch(self):
+        launcher = runpy.run_path(str(BIN / "agy-worker"))
+        home = self.root / "unacknowledged"
+        home.mkdir()
+        status = {"state": "starting", "pid": 42}
+        crew_seat.write_json(home / "status.json", status)
+        process = Mock(pid=42)
+        process.poll.return_value = None
+        self.assertFalse(launcher["await_startup"](process, home, timeout=0))
+        self.assertEqual(json.loads((home / "status.json").read_text()), status)
+        self.assertEqual(json.loads((home / "startup-wait.json").read_text())["state"], "unacknowledged")
+        process.terminate.assert_not_called()
+        process.kill.assert_not_called()
+
+    def test_policy_unreadable_is_not_absent_or_auto(self):
+        self.assertEqual(crew_seat.read_policy(self.state, "absent"), {})
+        self.policy("pinned", "pin", CLAUDE_OPUS)
+        with patch.dict(os.environ, self.env):
+            seat = crew_seat.SeatRunner("worker:claude", name="pinned", cwd=self.root)
+        with patch.object(crew_seat, "read_policy", side_effect=crew_seat.PolicyReadError("storage unavailable")):
+            self.assertFalse(seat.apply_policy())
+            self.assertEqual(seat.mode, "pin")
+            self.assertEqual(str(seat.primary), CLAUDE_OPUS)
+            self.assertEqual(seat.policy_error, "storage unavailable")
+        self.assertTrue(seat.apply_policy())
+        self.assertIsNone(seat.policy_error)
+        with self.db() as db:
+            db.execute("DROP TABLE meta")
+        with self.assertRaisesRegex(crew_seat.PolicyReadError, "storage unavailable"):
+            crew_seat.read_policy(self.state, "absent")
+        launch = self.launch_detached("unreadable", AGY_OPUS, check=False)
+        self.assertNotEqual(launch.returncode, 0)
+        status = json.loads((self.state / "agy-workers/unreadable/status.json").read_text())
+        self.assertEqual(status["result_status"], "INITIALIZATION_FAILED")
+        self.assertIn("storage unavailable", status["error"])
+        self.assertEqual(self.trace("unreadable"), [])
+
+    def test_worker_heartbeat_wait_and_signal_receipts(self):
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGKILL):
+            with self.subTest(sig=sig):
+                name = f"waiting-{sig.name}"
+                self.policy(name, "pin", AGY_OPUS)
+                Cooldowns(self.state).record(AGY_OPUS, 120)
+                home, pidfd = self.launch_detached(name, AGY_OPUS)
+                self.assertIsNotNone(pidfd)
+                evidence = home / "holder-observation.json"
+                def waiting():
+                    sample = json.loads(evidence.read_text())
+                    return sample if sample["state"] == "waiting" else None
+                first = self.wait(waiting)
+                self.assertGreater(first["process_start_ticks"], 0)
+                self.assertTrue(first["boot_id"])
+                if sig == signal.SIGTERM:
+                    later = self.wait(lambda: (sample if (sample := waiting()) and
+                                              sample["heartbeat"] > first["heartbeat"] else None), seconds=5)
+                    self.assertEqual(later["started"], first["started"])
+                    self.assertEqual(later["since"], first["since"])
+                signal.pidfd_send_signal(pidfd, sig)
+                self.assertTrue(select.select([pidfd], [], [], 5)[0])
+                status = json.loads((home / "status.json").read_text())
+                self.assertEqual(status["pid"], first["pid"])
+                self.assertIn("initialized_at", status)
+                if sig == signal.SIGKILL:
+                    self.assertEqual(status["state"], "running")
+                    self.assertNotIn("finished_at", status)
+                    self.assertEqual(json.loads(evidence.read_text())["state"], "waiting")
+                else:
+                    self.assertEqual((status["state"], status["result_status"], status["signal"]),
+                                     ("stopped", sig.name, sig))
+                    final = json.loads(evidence.read_text())
+                    self.assertEqual(final["state"], "stopped")
+                    self.assertEqual(final["started"], first["started"])
+                self.assertEqual(self.trace(name), [])
+
+    def test_holder_start_is_immutable_across_state_changes_and_rotation(self):
+        with patch.dict(os.environ, self.env):
+            seat = crew_seat.SeatRunner("lead", cwd=self.root)
+        with seat.owner():
+            path = seat.home / "holder-observation.json"
+            first = json.loads(path.read_text())
+            for state in ("dispatch", "running", "idle", "waiting"):
+                seat.observe_holder(state)
+                sample = json.loads(path.read_text())
+                self.assertEqual(sample["state"], state)
+                self.assertEqual(sample["started"], first["started"])
+                self.assertGreaterEqual(sample["since"], first["since"])
+            seat.rotate("fixture rotation")
+            self.assertEqual(json.loads(path.read_text())["started"], first["started"])
+
+    def test_timeout_and_no_result_are_distinct_terminal_receipts(self):
+        for name, action, status in (("timeout", {"hang": True}, "PROVIDER_TIMEOUT"),
+                                     ("eof", {"exit_without_result": True}, "NO_RESULT")):
+            with self.subTest(name=name):
+                self.policy(name, "pin", AGY_OPUS)
+                self.plan((f"{name}/{AGY_OPUS}/worker", [action]))
+                with patch.dict(self.env, {"CREW_SEAT_TURN_TIMEOUT_SEC": "1"}):
+                    _, final = self.detached(name, AGY_OPUS)
+                self.assertEqual((final["state"], final["result_status"]), ("failed", status))
+
+    def test_failed_rotation_notes_are_not_handoff_evidence(self):
+        with patch.dict(os.environ, self.env):
+            seat = crew_seat.SeatRunner("lead", cwd=self.root)
+        agent = Mock(identity="fixture", context_seen=True, window=100, context=100)
+        seat.agent = agent
+        def failed(*_):
+            seat.marker.touch()
+            return "failed", {}
+        with patch.multiple(seat, open_agent=Mock(return_value=agent), persist=Mock(),
+                            rotate=Mock(), turn=Mock(side_effect=failed)):
+            self.assertFalse(seat.quiet_lead_rotation())
+            self.assertIsNone(seat.rotation_session)
+            self.assertFalse(seat.marker.exists())
+            seat.rotate.assert_not_called()
+            seat.turn.side_effect = None
+            seat.turn.return_value = ("success", {})
+            self.assertTrue(seat.quiet_lead_rotation())
+            self.assertEqual(seat.rotation_session, agent.identity)
+            seat.rotate.assert_not_called()
+            self.assertTrue(seat.quiet_lead_rotation())
+            seat.rotate.assert_called_once()
 
     def test_detached_worker_fails_over_from_agy_to_claude(self):
         self.plan((f"detached/{AGY_OPUS}/worker", [{"quota": QUOTA}]))
@@ -682,19 +891,18 @@ class SeatFixture(unittest.TestCase):
         self.assertEqual([r["phase"] for r in self.trace("lead")], ["bootstrap"])
         self.assertEqual(core.sql("SELECT count(*) FROM mail WHERE delivery='passive' AND read_at IS NULL"), [(11,)])
         done = core.run("done", "--from", "fixture", "--id", "done-one", "finished work")
-        self.wait(lambda: self.seat_state("lead-agy").get("digest_seq", 0) > 0)
+        self.wait(lambda: self.seat_state("lead-agy").get("turn") == 2)
         time.sleep(.25)
         trace = self.trace("lead")
         self.assertEqual([row["phase"] for row in trace], ["bootstrap", "wake"])
-        self.assertEqual(trace[1]["prompt"].splitlines()[:7], [
-            "[crew] FYI digest", "- worker-1: progress-7", "- worker-2: progress-8",
-            "- worker-0: progress-9", "- observer: [META] fixture observation (decide and reply to observer; update the charters and meta.md if it changes how the crew works)",
-            "", crew_seat.WAKE["lead"],
-        ])
+        self.assertEqual(trace[1]["prompt"].splitlines()[0], crew_seat.WAKE["lead"])
+        self.assertNotIn("progress-", trace[1]["prompt"])
+        self.assertNotIn("fixture observation", trace[1]["prompt"])
         inbox = (self.state / "fixture-inbox.txt").read_text()
         self.assertIn("DONE: finished work", inbox)
         self.assertIn("[META] fixture observation", inbox)
-        self.assertIn("progress-0\nDetailed body.", inbox)
+        for i in range(10):
+            self.assertEqual(inbox.count(f"progress-{i}\nDetailed body."), 1)
         self.assertEqual(core.sql("SELECT count(*) FROM mail WHERE delivery='passive' AND read_at IS NULL"), [(0,)])
         self.assertEqual(core.sql("SELECT json_extract(row,'$.kind'), read_at IS NOT NULL FROM mail WHERE id=?",
                                   (done["mail_id"],)), [("done", 1)])
@@ -743,8 +951,11 @@ class SeatFixture(unittest.TestCase):
         core = self.real_store()
         core.seed_meta("snapshot:agents.json", {"fixture-worker": {"status": "running"}})
         core.seed_streams({"fixture-queue": {"state": "working"}})
+        core.seed_meta("lead-external", True)
         core.run("queue", "fixture-queue", "add", "fixture queued work", json_output=False)
         core.run("at", "1h", "lead", "--from", "fixture", "fixture future timer")
+        core.run("send", "lead", "--kind", "fyi", "--from", "alumnus", "archived progress")
+        self.assertIn("archived progress", core.run("inbox", "lead", json_output=False))
         core.run("send", "lead", "--kind", "fyi", "--from", "fixture-worker", "fixture progress")
         steps = [
             {"step_index": 1, "state": "ACTIVE", "step_type": "tool",
@@ -775,11 +986,14 @@ class SeatFixture(unittest.TestCase):
                        "fixture-worker: fixture progress", "fixture-queue | ready | 1",
                        "Timers | recipient | due (UTC)", " | lead | "):
             self.assertIn(marker, rows[6]["prompt"])
-        self.assertEqual(self.read_count("lead"), 4)
-        self.assertEqual(core.sql("SELECT count(*) FROM mail WHERE delivery='passive'"), [(1,)])
+        self.assertNotIn("archived progress", rows[6]["prompt"])
+        self.assertNotIn("Before acting, read the current handoff notes", rows[6]["prompt"])
+        self.assertEqual(self.read_count("lead"), 5)
+        self.assertEqual(core.sql("SELECT count(*) FROM mail WHERE delivery='passive'"), [(2,)])
+        self.assertIn("archived progress", core.run("inbox", "lead", "--all", json_output=False))
         observation = self.rows(self.state / "lead-agy/context-turns.ndjson")[1]
         self.assertEqual((observation["input_context_delta"], observation["provider_output_tokens"]), (60000, 17))
-        self.assertGreater(observation["estimated_tokens"]["mail"], 5)
+        self.assertEqual(observation["surfaced_utf8_bytes"]["mail"], len("fixture mail bytes"))
         self.assertEqual(observation["estimated_tokens"]["tool_output"], 3)
         self.assertEqual(observation["estimated_tokens"]["images"], 64)
         self.assertEqual(observation["estimated_tokens"]["replies"], 2)
@@ -859,11 +1073,12 @@ class SeatFixture(unittest.TestCase):
 
         return home, control, brief, native_id, rpc
 
-    def test_native_quota_keeps_original_wake_fence_and_reports_handoff(self):
+    def test_native_quota_resumes_in_place_without_a_second_notice_then_can_handoff(self):
         from crew_native import WAKE as PINNED_WAKE
         self.plan((f"native-worker/{CLAUDE_OPUS}/wake", [{"quota": "429 resource_exhausted. Resets in 30s.",
                                                         "tokens": 135000},
-                                                       {"marker": True, "tokens": 136000}]))
+                                                       {"tokens": 136000},
+                                                       {"marker": True, "tokens": 137000}]))
         home, control, brief, native_id, rpc = self.native_claude(parent="fixture-manager")
         first = rpc("wake", wake_id="wake:original", text=PINNED_WAKE)
         self.assertEqual(first["outcome"], "effect_recorded")
@@ -889,20 +1104,68 @@ class SeatFixture(unittest.TestCase):
         self.wait(lambda: len(self.notices("native-worker")) == 1)
         self.assertIn(str(brief), self.notices("native-worker")[0][-1])
         self.assertIn(AGY_OPUS, self.notices("native-worker")[0][-1])
-        # Simulate expiry, then witness an advisory marker on the same pinned native.
+        # Expiry admits the pending wake in place, without a handoff or a
+        # second notice. An ordinary healthy turn must not park the worker.
+        instance = rpc("health")["runtime_instance"]
         ledger.path.write_text("{}")
         second = rpc("wake", wake_id="wake:new", text=PINNED_WAKE)
+        self.assertEqual(second["outcome"], "effect_recorded")
         self.assertEqual(second["seat"]["context_tokens"], 135000)
         self.assertIn("handoff_hint", second["seat"])
+        self.wait(lambda: rpc("health")["busy"] is False)
+        self.assertEqual(rpc("health")["runtime_instance"], instance)
+        self.assertEqual(self.rows(events), [event])
+        self.assertEqual(len(self.notices("native-worker")), 1)
+        self.assertTrue(rpc("wake", wake_id="wake:new", text=PINNED_WAKE)["replay"])
+        # A later explicit marker is a distinct intentional handoff.
+        third = rpc("wake", wake_id="wake:handoff", text=PINNED_WAKE)
+        self.assertEqual(third["outcome"], "effect_recorded")
         self.wait(lambda: len(self.rows(events)) == 2)
         self.assertEqual(self.rows(events)[1]["kind"], "seat_handoff")
         self.assertEqual(self.rows(events)[1]["native_id"], native_id)
         self.wait(lambda: len(self.notices("native-worker")) == 2)
         self.assertEqual([argv[:2] for argv in self.notices("native-worker")],
                          [["send", "fixture-manager"]] * 2)
-        self.assertEqual([row["model"] for row in self.trace("native-worker")], [CLAUDE_OPUS] * 2)
+        self.assertEqual([row["model"] for row in self.trace("native-worker")], [CLAUDE_OPUS] * 3)
         self.assertFalse((home / "handoff-ready").exists())
         self.assertEqual(ledger.snapshot(), {})
+
+    def test_native_handoff_without_cooldown_or_fallback_reports_park(self):
+        control = self.state / "native-handoff" / "control"
+        control.mkdir(parents=True)
+        with patch.dict(os.environ, {"CREW_STATE": str(self.state), "CREW_NAME": "native-worker"}):
+            seat = crew_seat.NativeSeat(control, "codex", "gpt-6.2-sol")
+        seat.chain = (seat.model,)
+        seat.notes.write_text("Fixture notes\n")
+        seat.marker.touch()
+        events = []
+        seat.finish("native-fixture", "turn-fixture", "completed", lambda kind, **fields: events.append((kind, fields)))
+        self.assertEqual(events[0][0], "seat_handoff")
+        self.assertIsNone(events[0][1]["recommended"])
+        self.assertEqual(seat.cooldowns.snapshot(), {})
+        notice = seat.notices.get_nowait()["text"]
+        self.assertIn("actionable mail is waiting", notice)
+        self.assertNotIn("cooldown", notice)
+
+    def test_native_auth_failure_fences_a_new_wake_without_provider_input(self):
+        from crew_native import WAKE as PINNED_WAKE
+        self.plan((f"native-worker/{CLAUDE_OPUS}/wake", [
+            {"error": "Failed to authenticate: OAuth token revoked. Please log in again."},
+        ]))
+        _, control, _, native_id, rpc = self.native_claude()
+        self.assertEqual(rpc("wake", wake_id="wake:original", text=PINNED_WAKE)["outcome"],
+                         "effect_recorded")
+        self.wait(lambda: self.rows(control / "seat-events.jsonl"))
+        state = json.loads((control / "auth-state.json").read_text())
+        self.assertEqual((state["native_id"], state["reason"], state["state"]),
+                         (native_id, "oauth_token_revoked", "failed"))
+        self.assertTrue(rpc("wake", wake_id="wake:original", text=PINNED_WAKE)["replay"])
+        for _ in range(2):
+            refused = rpc("wake", wake_id="wake:new", text=PINNED_WAKE)
+            self.assertEqual(refused["input_reason"], "native_auth_failed")
+        self.assertEqual(len(self.trace("native-worker")), 1)
+        self.assertNotIn("wake:new", json.loads((control / "wakes.json").read_text()))
+        self.assertEqual(self.notices("native-worker"), [])
 
     def test_native_auth_refusal_before_eof_stays_worker_local(self):
         from crew_native import WAKE as PINNED_WAKE
@@ -929,7 +1192,7 @@ class SeatFixture(unittest.TestCase):
         self.assertEqual([(r["model"], r["phase"]) for r in self.trace("lead")],
                          [(LEAD_PRIMARY, "bootstrap"), (LEAD_PRIMARY, "wake"), (LEAD_PRIMARY, "refresh"),
                           (CLAUDE_OPUS, "bootstrap"), (CLAUDE_OPUS, "wake")])
-        self.assertIn("read the current handoff notes", self.trace("lead")[3]["prompt"])
+        self.assertIn("Current state: fixture only. Next step: continue.", self.trace("lead")[3]["prompt"])
         saved = self.seat_state("lead-agy")
         self.assertEqual((saved["active"], saved["primary"], saved["mode"], saved["policy_revision"]),
                          (CLAUDE_OPUS, CLAUDE_OPUS, "prefer", 1))

@@ -83,6 +83,11 @@ pub(super) fn observe(c: &Connection, body: &Value, at: &str, ms: i64) -> Result
     if observed["url"] != row["url"] || body["tracking_id"] != row["tracking_id"] {
         return Err("stream_binding".into());
     }
+    if row["state"] != "closed" && crew_store::mail::replacing_conversation(&row) {
+        return Ok(
+            json!({"outcome":"stream_observed","stream":n,"state":row["state"],"action":null}),
+        );
+    }
     let observed_ms = observed["observed_at"]
         .as_str()
         .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
@@ -99,6 +104,16 @@ pub(super) fn observe(c: &Connection, body: &Value, at: &str, ms: i64) -> Result
             json!({"outcome":"stream_observed","stream":n,"state":row["state"],"action":null}),
         );
     }
+    if !["closed", "retired"].contains(&row["state"].as_str().unwrap_or("")) {
+        super::governors::chatgpt_notices(
+            c,
+            n,
+            &row["mode"],
+            &observed["provider_notices"],
+            at,
+            ms,
+        )?;
+    }
     row["last_observed_ms"] = json!(observed_ms);
     let watching = body["watch"] == true;
     let previous = row.clone();
@@ -112,7 +127,8 @@ pub(super) fn observe(c: &Connection, body: &Value, at: &str, ms: i64) -> Result
     };
     row["checked"] = json!(at);
     row["last_check"] = json!(status);
-    if !frozen && ["working", "stopped"].contains(&status) {
+    let complete = completed(observed);
+    if !frozen && (status == "working" || complete) {
         row["state"] = json!(status);
     }
     row["check_error"] = json!(
@@ -126,7 +142,7 @@ pub(super) fn observe(c: &Connection, body: &Value, at: &str, ms: i64) -> Result
     if !frozen {
         super::stream_commands::observe_liveness(&mut row, observed, ms);
     }
-    row["last_check_complete"] = json!(completed(observed) && !active_evidence(&row, ms));
+    row["last_check_complete"] = json!(complete && !active_evidence(&row, ms));
     // Cancel only pre-send reservations, including those left by the retired
     // timeout/unreachable policy. A failed read cannot prove a turn has ended.
     // Do this even on a held stream or a non-watch observation, before admission.
@@ -357,11 +373,36 @@ pub(super) fn apply(c: &Connection, body: &Value, at: &str, ms: i64) -> Result<V
                 return Err("stream_action_stage".into());
             }
             let result = &body["result"];
+            super::governors::chatgpt_notices(
+                c,
+                n,
+                &row["mode"],
+                &result["provider_notices"],
+                at,
+                ms,
+            )?;
             let old = text(&row, "url")?.to_owned();
-            let url = result["url"]
+            let reported = result["url"]
                 .as_str()
-                .filter(|url| *url != old && super::stream_commands::conversation_url(url));
-            let confirmed = url.is_some()
+                .filter(|url| super::stream_commands::conversation_url(url));
+            let locator = pending["locator"].as_str().map(str::to_owned);
+            if locator.as_deref().is_some_and(|_| {
+                reported.is_some_and(|url| {
+                    !super::stream_commands::same_conversation(&pending["locator"], url)
+                })
+            }) || (locator.is_some() && result["sent"] == false)
+            {
+                return Err("stream_locator_conflict".into());
+            }
+            let url = reported.or(locator.as_deref());
+            if let Some(url) = url.filter(|_| result["sent"] != false) {
+                if super::stream_commands::same_conversation(&json!(old), url)
+                    || super::stream_commands::conversation_owned_elsewhere(c, n, &row, url)?
+                {
+                    return Err("stream_locator_binding".into());
+                }
+            }
+            let confirmed = reported.is_some()
                 && result["sent"] != false
                 && (result["ok"] == true || result["already_submitted"] == true);
             let refused = !confirmed && result["sent"] == false && result["ok"] == false;
@@ -408,7 +449,7 @@ pub(super) fn apply(c: &Connection, body: &Value, at: &str, ms: i64) -> Result<V
                 )?;
             } else if !closed {
                 row["state"] = json!("unconfirmed");
-                row["pending_url"] = result["url"].clone();
+                row["pending_url"] = json!(url);
                 row["check_error"] = json!("automatic send unresolved");
                 notice(
                     c,

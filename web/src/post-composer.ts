@@ -1,52 +1,87 @@
-// Compose addressed messages to concierge; replies appear in the separate timeline.
-import { LiveView } from "../api";
-import { ownerPostAvailable } from "../capabilities";
-import { h, replace, svgIcon } from "../dom";
-import { allowedFiles, fileExt, loadFiles, samePost } from "../post-files";
-import { OUTBOX_FULL, OUTBOX_LIMIT, type PendingPost, postOutbox, readDraft, SAVE_FAILED, saveDraft } from "../post-outbox";
-import type { MountedView, ViewEnv } from "../registry";
-import type { Attachment, PostRow, PostsData, ReceivedPost, Source } from "../types";
-import { Scope, SourceLine, when } from "../ui";
-import { keyLabel, pressed } from "../wm/keys";
+// Owner Post composer, attachment staging, outbox cards and IME-safe submission, mounted inside the Concierge
+// timeline. Reuses the durable outbox, IndexedDB attachment store and cross-document locks verbatim.
+import { h, replace, svgIcon } from "./dom";
+import { allowedFiles, fileExt, loadFiles } from "./post-files";
+import {
+  legacyPostInstance,
+  OUTBOX_FULL,
+  OUTBOX_LIMIT,
+  type PendingPost,
+  type PostOutbox,
+  postOutbox,
+  readDraft,
+  SAVE_FAILED,
+  saveDraft,
+} from "./post-outbox";
+import type { Attachment, PostRow, ReceivedPost } from "./types";
+import type { Scope } from "./ui";
+import { keyLabel, pressed } from "./wm/keys";
 
-export function mountPost(el: HTMLElement, env: ViewEnv): MountedView {
-  env.setTitle("Post");
-  if (!ownerPostAvailable()) {
-    el.append(h("p", { class: "empty", "data-post-unavailable": "" }, "Posting is not available on this server yet."));
-    return { dispose() {}, update: (route) => route.page === "post" };
-  }
-  const scope = new Scope(env.gap);
-  const textOutbox = postOutbox(env.instance, false);
-  const fileOutbox = postOutbox(env.instance, true);
-  const pendingItems = (): PendingPost[] => [...textOutbox.items, ...fileOutbox.items]
-    .sort((a, b) => a.at.localeCompare(b.at));
-  const received = () => [...textOutbox.received.values(), ...fileOutbox.received.values()];
-  const canDiscard = (key: string): boolean => textOutbox.canDiscard(key) || fileOutbox.canDiscard(key);
-  const reconcile = (row: PostRow): void => (row.attachments?.length ? fileOutbox : textOutbox).reconcile(row);
-  const area = h("textarea", { class: "ctext", rows: 4, enterkeyhint: "enter", "aria-label": "Post",
-    placeholder: "A wish, a feeling, a complaint, an idea…", "data-post-compose": "" });
-  area.value = readDraft(env.instance); // the only restoration of a draft into this mounted node
+export interface ComposerOptions {
+  instance: string;
+  scope: Scope;
+  setPendingCount(sending: number, notSent: number): void;
+  onReceive(row: ReceivedPost): void;
+  hasRow(item: PendingPost): boolean;
+  onOutbox(update: () => void): void;
+  onEnqueued(): void;
+}
+
+export interface PostComposer {
+  readonly compose: HTMLElement;
+  readonly outbox: HTMLElement;
+  pendingItems(): PendingPost[];
+  received(): ReceivedPost[];
+  reconcile(row: PostRow): void;
+  renderOutbox(): void;
+  dispose(): void;
+}
+
+export function mountPostComposer(opts: ComposerOptions): PostComposer {
+  const textOutbox = postOutbox(opts.instance, false);
+  const fileOutbox = postOutbox(opts.instance, true);
+  const legacy = legacyPostInstance(opts.instance);
+  const legacyTextOutbox = legacy ? postOutbox(legacy, false) : null;
+  const legacyFileOutbox = legacy ? postOutbox(legacy, true) : null;
+  const allBoxes: PostOutbox[] = [
+    textOutbox,
+    fileOutbox,
+    ...(legacyTextOutbox ? [legacyTextOutbox] : []),
+    ...(legacyFileOutbox ? [legacyFileOutbox] : []),
+  ];
+  const entries = (): { box: PostOutbox; item: PendingPost }[] =>
+    allBoxes.flatMap((box) => box.items.map((item) => ({ box, item })))
+      .sort((a, b) => a.item.at.localeCompare(b.item.at));
+  const pendingItems = (): PendingPost[] => entries().map(({ item }) => item);
+  const received = (): ReceivedPost[] => allBoxes.flatMap((box) => [...box.received.values()]);
+  const canDiscard = (key: string): boolean => allBoxes.some((box) => box.canDiscard(key));
+  const reconcile = (row: PostRow): void => {
+    for (const box of row.attachments?.length ? [fileOutbox, legacyFileOutbox] : [textOutbox, legacyTextOutbox]) {
+      box?.reconcile(row);
+    }
+  };
+
+  const area = h("textarea", {
+    class: "ctext", rows: 2, enterkeyhint: "enter", "aria-label": "Message to concierge",
+    placeholder: "A wish, a feeling, a complaint, an idea…", "data-post-compose": "",
+  });
+  area.value = readDraft(opts.instance); // the only restoration of a draft into this mounted node
   const submit = h("button", { type: "button", class: "btn primary", title: keyLabel("Mod+Enter"), "data-post-submit": "" }, "Send");
   const picker = h("input", { type: "file", multiple: true, hidden: true, "aria-label": "Attachments", "data-post-files": "" });
   const attach = h("button", { type: "button", class: "btn", "data-post-attach": "" }, svgIcon("attach"), "Attach files");
   const chips = h("ul", { class: "post-attachments", "aria-label": "Attachments", "data-post-attachments": "" });
   const result = h("div", { class: "cresult", role: "status", "data-post-result": "" });
   const outbox = h("div", { class: "post-outbox", "data-post-outbox": "" });
-  const sources = new SourceLine(scope);
-  const sent = h("div", { class: "post-sent", "data-post-sent-line": "" });
-  const scroll = h("div", { class: "post-scroll", "data-post-scroll": "", "data-keep-scroll": "" }, outbox, sent, sources.el);
   const compose = h("div", { class: "compose", "data-post-composer": "" }, area, picker, chips,
-    h("div", { class: "cbar" }, h("span", { class: "post-private" }, svgIcon("lock"), "Private · to concierge · send anytime"),
+    h("div", { class: "cbar" }, h("span", { class: "post-private" }, svgIcon("lock"), h("span", null, "Private · to concierge", h("span", { class: "post-private-extra" }, " · send anytime"))),
       h("div", { class: "post-actions" }, attach, submit)), result);
-  el.append(h("section", { class: "post-page" }, compose, scroll));
-  const rows = new Map<number, ReceivedPost>(); // this owner's messages only; concierge rows are the timeline's
+
   let composing = false;
   let inputRevision = 0;
   let admitting = false;
   let compositionEpoch = 0;
   let sendAfterComposition = false;
   let disposed = false;
-  let live: LiveView<PostsData> | undefined;
   let sendFrame: number | null = null;
   const attachments: { file: File; preview?: string }[] = [];
 
@@ -120,30 +155,10 @@ export function mountPost(el: HTMLElement, env: ViewEnv): MountedView {
     addFiles(Array.from(event.dataTransfer.files));
   });
 
-  const renderSent = (): void => {
-    const latest = Math.max(0, ...rows.keys());
-    const row = rows.get(latest);
-    const shown = sent.firstElementChild as HTMLElement | null;
-    if (!row) { replace(sent); return; }
-    if (shown && shown.dataset.postId === String(row.id) && shown.dataset.read === String(Boolean(row.read_at))) return;
-    replace(sent, renderSentLine(row));
-  };
-  const place = (row: ReceivedPost): boolean => {
-    if (row.from !== "owner") return false;
-    const pending = pendingItems().find((item) => item.key === row.key);
-    // A confirmation for a key with queued files must identify that same file intent.
-    if (pending && (pending.attachments || row.attachments) && !samePost(pending, row)) return false;
-    const prior = rows.get(row.id);
-    // Original words and their receipt are immutable; a bad patch must not silently replace them.
-    if (prior && (!samePost(prior, row) || prior.at !== row.at)) { scope.gap(); return false; }
-    rows.set(row.id, row);
-    return true;
-  };
   const renderOutbox = (): void => {
-    for (const row of received()) if (!rows.has(row.id)) place(row);
-    const items = pendingItems();
-    const children = items.filter((p) => ![...rows.values()].some((r) => samePost(r, p))).map((item) => {
-      const box = item.attachments ? fileOutbox : textOutbox;
+    for (const row of received()) opts.onReceive(row);
+    const items = entries();
+    const children = items.filter(({ item }) => !opts.hasRow(item)).map(({ box, item }) => {
       const busy = box.sending === item.key;
       const retry = h("button", { type: "button", class: "btn", disabled: busy }, "Retry");
       const edit = h("button", { type: "button", class: "btn", "data-post-edit": item.key }, "Edit");
@@ -167,7 +182,7 @@ export function mountPost(el: HTMLElement, env: ViewEnv): MountedView {
         // Recheck the composer and the durable send fence after loading the attachment bytes.
         const moved = await box.discard(item.key, () => {
           if (!editing()) { skipped = true; return false; }
-          return saveDraft(env.instance, item.text);
+          return saveDraft(opts.instance, item.text);
         }, () => {
           area.value = item.text;
           addFiles(files);
@@ -181,14 +196,15 @@ export function mountPost(el: HTMLElement, env: ViewEnv): MountedView {
       const reload = item.expired ? h("button", { type: "button", class: "btn", onclick: () => location.reload() }, "Reload") : null;
       return h("div", { class: "cresult cdraft", "data-post-key": item.key },
         h("div", { class: "post-words" }, item.text), attachmentNames(item.attachments),
-        h("div", { class: busy ? "muted" : item.blocked ? "red" : "amber", role: "status" }, busy ? "Sending…" : item.error ?? "Sending…"),
-        h("div", { class: "draft-buttons" }, retry, edit, discard, reload));
+        h("div", { class: busy ? "muted" : item.blocked ? "red" : "amber", role: "status" }, busy ? "Sending…" : item.error ?? "Queued"),
+        !busy && (item.error || item.blocked) ? h("div", { class: "draft-buttons" }, retry, edit, discard, reload) : null);
     });
     replace(outbox, children);
-    renderSent();
-    env.setTitle(items.length ? "Post (" + items.length + " not sent)" : "Post");
+    const sending = items.filter(({ box, item }) => box.sending === item.key).length;
+    opts.setPendingCount(sending, items.length - sending);
     controls();
   };
+
   const send = async (): Promise<void> => {
     if (disposed || composing || admitting || (!area.value.trim() && !attachments.length) || pendingItems().length >= OUTBOX_LIMIT) return;
     const text = area.value;
@@ -206,14 +222,16 @@ export function mountPost(el: HTMLElement, env: ViewEnv): MountedView {
       if (revision === inputRevision && epoch === compositionEpoch && !composing) {
         area.value = "";
         inputRevision++;
-        saveDraft(env.instance, "");
+        saveDraft(opts.instance, "");
         area.focus({ preventScroll: true });
       }
       result.textContent = "";
+      opts.onEnqueued();
     }
     controls();
   };
-  area.addEventListener("input", () => { inputRevision++; saveDraft(env.instance, area.value); controls(); });
+
+  area.addEventListener("input", () => { inputRevision++; saveDraft(opts.instance, area.value); controls(); });
   area.addEventListener("keydown", (event) => {
     if (!composing && pressed(event, "send")) { event.preventDefault(); void send(); }
   });
@@ -231,7 +249,7 @@ export function mountPost(el: HTMLElement, env: ViewEnv): MountedView {
       if (epoch !== compositionEpoch || disposed) return;
       sendFrame = null;
       composing = false;
-      saveDraft(env.instance, area.value);
+      saveDraft(opts.instance, area.value);
       if (sendAfterComposition) { sendAfterComposition = false; void send(); }
       else controls();
     });
@@ -240,63 +258,36 @@ export function mountPost(el: HTMLElement, env: ViewEnv): MountedView {
     if (composing) { sendAfterComposition = true; area.blur(); }
     else void send();
   });
-  scope.add(textOutbox.subscribe(renderOutbox));
-  scope.add(fileOutbox.subscribe(renderOutbox));
-  const start = (): void => {
-    live?.stop();
-    live = new LiveView<PostsData>("posts", null, {
-      snapshot: (snapshot) => {
-        sources.set(snapshot.sources);
-        rows.clear();
-        for (const row of snapshot.data.posts) if (place(row)) reconcile(row);
-        for (const row of received()) if (!rows.has(row.id)) place(row);
-        renderOutbox();
-      },
-      patches: (batch) => {
-        for (const patch of batch) {
-          if (patch.op === "status") sources.update(patch.key, patch.value as Source);
-          else if (patch.source === "posts" && (patch.op === "upsert" || patch.op === "append")) {
-            const row = patch.value as PostRow;
-            if (place(row)) reconcile(row);
-          } else if (patch.source === "posts" && patch.op === "remove") rows.delete(Number(patch.key));
-        }
-        renderOutbox();
-      },
-      gap: () => scope.gap(),
-    }).start();
-  };
-  start();
+
+  let ready = false;
+  for (const box of allBoxes) opts.scope.add(box.subscribe(() => { if (ready) opts.onOutbox(renderOutbox); }));
+  ready = true;
   controls();
+
   return {
-    update: (route) => route.page === "post",
-    reload: start,
+    compose,
+    outbox,
+    pendingItems,
+    received,
+    reconcile,
+    renderOutbox,
     dispose() {
       disposed = true;
       clearAttachments();
       if (sendFrame !== null) cancelAnimationFrame(sendFrame);
-      live?.stop();
-      scope.dispose();
     },
   };
 }
 
-/** The one confirmation Post shows: the latest sent message, folded to a few lines, with Sent or Read. */
-function renderSentLine(row: ReceivedPost): HTMLElement {
-  return h("div", { class: "sent-line", "data-post-sent": "", "data-post-id": row.id, "data-post-key": row.key, "data-read": String(Boolean(row.read_at)) },
-    h("div", { class: "sent-meta" }, h("span", { class: row.read_at ? "green" : "muted", "data-post-read": row.read_at ? "" : null }, row.read_at ? "Read by concierge" : "Sent"),
-      h("span", { class: "muted" }, " · "), when(row.at)),
-    h("div", { class: "post-words sent-words", "data-post-text": "" }, row.text), attachmentNames(row.attachments));
-}
-
 const localPreviewType = /^image\/(avif|gif|jpeg|png|webp)$/i;
 
-function fileSize(bytes: number): string {
+export function fileSize(bytes: number): string {
   if (bytes < 1024) return bytes + " B";
   if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + " KiB";
   return (bytes / (1024 * 1024)).toFixed(1) + " MiB";
 }
 
-function attachmentNames(files?: readonly Attachment[]): HTMLElement | null {
-  return files?.length ? h("ul", { class: "post-attachment-names", "aria-label": "Attachments" },
+export function attachmentNames(files?: readonly Attachment[], attrs?: Record<string, string>): HTMLElement | null {
+  return files?.length ? h("ul", { class: "post-attachment-names", "aria-label": "Attachments", ...attrs },
     files.map((file) => h("li", { "data-ext": fileExt(file.name) }, file.name + " · " + fileSize(file.size)))) : null;
 }

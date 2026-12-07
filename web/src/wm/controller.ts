@@ -28,7 +28,7 @@ export type Host = { readonly root: HTMLElement; readonly layer: HTMLElement };
 export type Front = { tab: string; title: string; route: Route | null };
 export type Wm = {
   /** Shows what a route names: its tab if one is open (in this workspace), otherwise a new one beside the tab in front. */
-  navigate(route: Route, opts?: OpenOpts): void;
+  navigate(route: Route, opts?: OpenOpts & { separate?: boolean }): void;
   /** A tab of this kind: the one that is open, or a new one. */
   go(kind: string): void;
   show(tab: string): void;
@@ -292,7 +292,10 @@ export function createWmController(
       const r = full(route);
       const { kind, tab } = routeKind(r);
       const views = L.views(root);
-      const there = tab ? (views.includes(tab) ? tab : undefined) : (cur()?.tabs.find((v) => kindOf(v) === kind) ?? views.find((v) => kindOf(v) === kind));
+      const matchingKind = (v: string): boolean => kindOf(v) === kind;
+      const exact = views.find((v) => matchingKind(v) && same(own.route(v), r));
+      const sameKind = o?.separate ? undefined : (cur()?.tabs.find(matchingKind) ?? views.find(matchingKind));
+      const there = tab ? (views.includes(tab) ? tab : undefined) : (exact ?? sameKind);
       if (there) {
         if (!same(own.route(there), r)) own.navigate(there, r);
         return show(there);

@@ -6,7 +6,12 @@ import crew_callbacks
 
 MAIL_STATES = ("working", "unknown", "stopped", "done", "unconfirmed")
 MAIL_RESULT_KEYS = ("ok", "url", "sent", "why", "already_submitted", "user_message_id",
-                    "prompt_sha256", "activity", "observed_at")
+                    "prompt_sha256", "activity", "observed_at", "provider_notices")
+
+
+def report_instruction(conversation):
+    return (f"Use --conversation with the value {conversation} on crew send, done, meta and queue "
+            "commands from this conversation.")
 
 
 def mail_step(name, row, namespace):
@@ -26,7 +31,7 @@ def mail_step(name, row, namespace):
         if result.get("ok") and result.get("url") != row["url"]:
             result = {"ok": False, "why": "browser returned a different conversation"}
         keys = ("url", "ok", "state", "turn_state", "research_complete", "stop_button",
-                "changing", "notices", "recovering", "observed_at", "user_message_id")
+                "changing", "notices", "recovering", "observed_at", "user_message_id", "provider_notices")
         observation = {key: result[key] for key in keys if key in result}
         observation.setdefault("url", row["url"])
         if isinstance(result.get("checked"), str):
@@ -107,6 +112,7 @@ def execute(name, row, decision, browser, namespace, env):
     number, prompt = attempt["number"], attempt["prompt"]
     message = (
         f"You are chatgpt:{name} in continuation {number}. Continue the task in {prompt}. "
+        f"{report_instruction(attempt['action_id'])} "
         f"Follow {namespace['ROOT']}/charters/chatgpt.md. "
         "Read the progress file named there (default .crew-progress.md in the task worktree), "
         "check the worktree, and update the file as you work."
@@ -115,7 +121,7 @@ def execute(name, row, decision, browser, namespace, env):
                  browser=browser, env=env)
     crew_callbacks.call("stream-continue-result", {
         "name": name, "action_id": attempt["action_id"],
-        "result": {key: result[key] for key in ("ok", "url", "why", "sent", "already_submitted", "activity", "observed_at") if key in result},
+        "result": {key: result[key] for key in ("ok", "url", "why", "sent", "already_submitted", "activity", "observed_at", "provider_notices") if key in result},
     })
 
 
@@ -125,6 +131,9 @@ def watch(names, namespace):
     for name in names:
         row = tracked.get(name, {})
         try:
+            if row.get("state") == "done" and row.get("launch_pending"):
+                namespace["chatgpt_reconcile"](name)
+                continue
             if row.get("state") in MAIL_STATES and mail_step(name, row, namespace):
                 continue
             if row.get("state") == "unconfirmed":

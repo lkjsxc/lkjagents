@@ -1,7 +1,7 @@
 // Shared pieces: page scope, the ticker, source lines, the gap bar and agent field formatting.
 
 import { h, replace } from "./dom";
-import { elapsed, idleFor, jstHMS, parseTime, relAge } from "./time";
+import { compactDuration, elapsed, idleFor, jstHMS, localWaitReason, parseTime, relAge } from "./time";
 import type { AgentRow, Source } from "./types";
 
 // ---------------------------------------------------------------- scope
@@ -51,7 +51,10 @@ function render(el: HTMLElement, now: number): void {
   const ms = Number(el.dataset.ms);
   if (!Number.isFinite(ms)) return;
   const kind = el.dataset.tick;
-  const text = kind === "elapsed" ? elapsed(ms, now) : kind === "idle" ? idleFor(ms, now) : relAge(ms, now);
+  const text = kind === "elapsed" ? elapsed(ms, now)
+    : kind === "idle" ? idleFor(ms, now)
+    : kind === "duration" ? compactDuration(now - ms)
+    : relAge(ms, now);
   const next = (el.dataset.prefix ?? "") + text + (el.dataset.suffix ?? "");
   if (el.textContent !== next) el.textContent = next;
 }
@@ -73,8 +76,8 @@ window.setInterval(() => {
   if (++slow % 5 === 0) for (const fn of tickers) fn();
 }, 100);
 
-/** A span that keeps itself current: kind "age" ("4 s ago"), "elapsed" ("4:12") or "idle" ("9 min"). */
-export function ticking(kind: "age" | "elapsed" | "idle", ms: number, prefix = "", suffix = "", cls?: string): HTMLSpanElement {
+/** A span that keeps itself current: kind "age" ("4 s ago"), "elapsed" ("4:12"), "idle" ("9 min") or "duration" ("2h 14m"). */
+export function ticking(kind: "age" | "elapsed" | "idle" | "duration", ms: number, prefix = "", suffix = "", cls?: string): HTMLSpanElement {
   const el = h("span", { "data-tick": kind, "data-ms": ms, "data-prefix": prefix, "data-suffix": suffix, class: cls ?? null });
   el.dataset.born = String(Date.now());
   render(el, Date.now());
@@ -253,8 +256,19 @@ export function roleLabel(name: string): string | null {
 export function agentState(a: AgentRow): HTMLElement {
   const r = a.record;
   const wrap = h("span", { class: "state", "data-agent-state": "" });
-  if (!r || !r.pinned || r.turn.state === "unknown") {
-    wrap.append(h("span", { class: "muted", "data-turn": "unknown" }, "unknown"));
+  if (a.holder?.state === "parked") {
+    const since = parseTime(a.holder.since);
+    wrap.append(h("span", {class:"st-idle","data-turn":"parked"}, since === null ? "parked" : ["parked ", ticking("idle",since)]));
+  } else if (a.wait_reason && !a.waiting_on_job) {
+    wrap.append(h("span", { class: "st-idle", "data-turn": "waiting", title: localWaitReason(a.wait_reason) ?? undefined }, "waiting"));
+  } else if (a.holder) {
+    const holder = a.holder;
+    const since = parseTime(holder.since);
+    const word = holder.state === "running" ? "running turn" : holder.state;
+    wrap.append(h("span", { class: holder.state === "running" ? "st-turn" : "muted", "data-turn": holder.state === "running" ? "in_turn" : holder.state },
+      since !== null && (holder.state === "running" || holder.state === "idle") ? [word + " ", ticking(holder.state === "running" ? "elapsed" : "idle", since)] : word));
+  } else if (!r || !r.pinned || r.turn.state === "unknown") {
+    wrap.append(h("span", { class: "muted", "data-turn": "unknown" }, "unobserved"));
   } else if (r.open_tool) {
     const since = parseTime(r.open_tool.since) ?? parseTime(r.turn.since);
     wrap.append(h("span", { class: "st-tool", "data-turn": "tool" }, `tool ${r.open_tool.name} `, since !== null ? ticking("elapsed", since) : "—"));

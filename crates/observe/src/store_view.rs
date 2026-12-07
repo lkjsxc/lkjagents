@@ -41,7 +41,57 @@ pub struct StoreObserver {
     metadata_ready: Condvar,
     mail: Mutex<BTreeMap<String, MailSignatures>>,
     posts: Option<OwnerPosts>,
+    lock_waits: fn(&Path) -> LockWaits,
+    lock_wait_cache: Mutex<Option<(Instant, LockWaits)>>,
 }
+#[derive(Clone)]
+pub struct LockWait {
+    pub reason: String,
+    pub since: String,
+}
+pub type LockWaits = BTreeMap<String, LockWait>;
+// A parent may have several outstanding jobs without being blocked on any
+// particular one. Failure-only recurring work creates no success dependency.
+fn delegation_owner<'a>(
+    job: &'a Value,
+    raw: &Value,
+    streams: &Map<String, Value>,
+) -> Option<&'a str> {
+    if job["failure_only"] != false
+        || !matches!(
+            job["state"].as_str(),
+            Some("queued" | "starting" | "running")
+        )
+    {
+        return None;
+    }
+    let owner = job["parent"].as_str()?;
+    if let Some(name) = owner.strip_prefix("chatgpt:") {
+        let stream = streams.get(name)?;
+        let conversation = raw["conversation"].as_str().filter(|id| !id.is_empty())?;
+        if crew_store::mail::conversation(stream) != Some(conversation)
+            || crew_store::mail::replacing_conversation(stream)
+            || matches!(stream["state"].as_str(), Some("closed" | "retired"))
+        {
+            return None;
+        }
+    }
+    Some(owner)
+}
+
+fn observe_job_locks(jobs: &mut [Value], lock_waits: &LockWaits) {
+    for job in jobs {
+        if job["state"] == "running"
+            && let Some(key) = job["name"].as_str()
+            && let Some(wait) = lock_waits.get(key)
+        {
+            job["state"] = json!("lock-waiting");
+            job["wait_reason"] = json!(wait.reason);
+            job["wait_started"] = json!(wait.since);
+        }
+    }
+}
+
 struct Cut {
     docs: BTreeMap<String, Value>,
     inventory_identity_error: Option<&'static str>,
@@ -49,6 +99,9 @@ struct Cut {
     records: BTreeMap<String, Journal>,
     archive: ArchiveCatalog,
     seat_models: BTreeMap<String, (String, String)>,
+    holder_evidence: BTreeMap<String, Value>,
+    delegated: BTreeMap<String, usize>,
+    wait_reasons: BTreeMap<String, String>,
     model_states: BTreeMap<String, Value>,
     mail_counts: BTreeMap<String, (u64, u64)>,
     feed: Vec<Value>,
@@ -107,6 +160,263 @@ fn active_seat_model(stream: &Path) -> Option<(String, String)> {
     }
     Some((backend.into(), model.into()))
 }
+// The holder writes its own heartbeat cadence and positive delivery observation.
+fn seat_evidence(stream: &Path, now: f64) -> (Value, Option<String>) {
+    let read = |name: &str| {
+        read_bounded(&stream.with_file_name(name), 64 * 1024)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .unwrap_or(Value::Null)
+    };
+    let sample = read("holder-observation.json");
+    let number = |key: &str| sample[key].as_f64().filter(|v| v.is_finite() && *v > 0.0);
+    let interval = number("interval_seconds").filter(|v| *v <= 60.0);
+    let heartbeat = number("heartbeat").filter(|v| *v <= now);
+    let since = number("since").filter(|v| heartbeat.is_some_and(|h| *v <= h));
+    let observed =
+        sample["version"] == 1 && interval.is_some() && heartbeat.is_some() && since.is_some();
+    // Legacy observations have no holder-instance start. Do not substitute the
+    // mutable state-transition timestamp or infer a lifetime from a journal.
+    let started = number("started").filter(|v| observed && since.is_some_and(|s| *v <= s));
+    let fresh = observed && now - heartbeat.unwrap() <= 3.0 * interval.unwrap();
+    let state = if !observed {
+        "unobserved"
+    } else if !fresh {
+        "stale"
+    } else {
+        match sample["state"].as_str() {
+            Some("running") => "running",
+            Some("idle") => "idle",
+            Some("waiting") => "waiting",
+            Some("stopped") => "stopped",
+            _ => "unobserved",
+        }
+    };
+    let stamp = |value: Option<f64>| {
+        value
+            .and_then(|v| chrono::DateTime::from_timestamp_millis((v * 1000.0) as i64))
+            .map(|at| at.to_rfc3339())
+    };
+    let model = read("model-state.json");
+    let quota = model["waiting"]
+        .as_f64()
+        .filter(|v| fresh && v.is_finite() && *v > now && matches!(state, "idle" | "waiting"));
+    let reason = quota
+        .and_then(|v| chrono::DateTime::from_timestamp((v as i64).max(0), 0))
+        .map(|at| format!("waiting for quota until {}", at.to_rfc3339()))
+        .or_else(|| {
+            (fresh && sample["state"] == "dispatch")
+                .then(|| "waiting for delivery confirmation".to_string())
+        })
+        .or_else(|| (state == "waiting").then(|| "waiting for provider availability".to_string()));
+    (
+        json!({"state":state,"started":stamp(started),"since":stamp(since),"heartbeat":stamp(heartbeat),"interval_seconds":interval}),
+        reason,
+    )
+}
+#[cfg(test)]
+mod holder_evidence_tests {
+    use super::*;
+    #[test]
+    fn holder_state_requires_fresh_positive_evidence() {
+        let root =
+            std::env::temp_dir().join(format!("crew-holder-evidence-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let stream = root.join("stream.ndjson");
+        let evidence = root.join("holder-observation.json");
+        let model = root.join("model-state.json");
+        assert_eq!(seat_evidence(&stream, 100.0).0["state"], "unobserved");
+        std::fs::write(
+            &evidence,
+            r#"{"version":1,"state":"running","since":80,"heartbeat":99,"interval_seconds":2}"#,
+        )
+        .unwrap();
+        let (legacy, _) = seat_evidence(&stream, 100.0);
+        assert_eq!(legacy["state"], "running");
+        assert!(legacy["started"].is_null());
+        assert_eq!(seat_evidence(&stream, 106.0).0["state"], "stale");
+        let instance_start = "1970-01-01T00:01:10+00:00";
+        for (state, since) in [
+            ("idle", 75),
+            ("running", 80),
+            ("waiting", 90),
+            ("stopped", 98),
+        ] {
+            std::fs::write(
+                &evidence,
+                json!({"version":1,"state":state,"started":70,"since":since,
+                "heartbeat":99,"interval_seconds":2})
+                .to_string(),
+            )
+            .unwrap();
+            let (sample, _) = seat_evidence(&stream, 100.0);
+            assert_eq!(sample["state"], state);
+            assert_eq!(sample["started"], instance_start);
+            assert_eq!(seat_evidence(&stream, 106.0).0["started"], instance_start);
+        }
+        std::fs::write(&evidence, r#"{"version":1,"state":"idle","started":90,"since":80,"heartbeat":99,"interval_seconds":2}"#).unwrap();
+        assert!(seat_evidence(&stream, 100.0).0["started"].is_null());
+        std::fs::write(
+            &evidence,
+            r#"{"version":1,"state":"dispatch","since":98,"heartbeat":99,"interval_seconds":2}"#,
+        )
+        .unwrap();
+        let (state, reason) = seat_evidence(&stream, 100.0);
+        assert_eq!(state["state"], "unobserved");
+        assert_eq!(reason.as_deref(), Some("waiting for delivery confirmation"));
+        std::fs::write(
+            &evidence,
+            r#"{"version":1,"state":"idle","since":80,"heartbeat":99,"interval_seconds":2}"#,
+        )
+        .unwrap();
+        std::fs::write(&model, r#"{"waiting":200,"last_quota":{"until":200}}"#).unwrap();
+        let (state, reason) = seat_evidence(&stream, 100.0);
+        assert_eq!(state["state"], "idle");
+        assert!(reason.unwrap().starts_with("waiting for quota until"));
+        assert!(seat_evidence(&stream, 110.0).1.is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn delegation_counts_all_active_completion_jobs_and_preserves_job_waits() {
+        let raw: Vec<Value> = [
+            ("a", "lead", "running", false, None),
+            ("b", "lead", "queued", false, None),
+            ("c", "lead", "running", true, None),
+            ("d", "lead", "exited", false, None),
+            ("e", "chatgpt:review", "starting", false, Some("current")),
+            ("f", "recurring-only", "running", true, None),
+            ("g", "chatgpt:review", "queued", false, Some("old")),
+            ("h", "chatgpt:review", "running", false, None),
+            (
+                "i",
+                "chatgpt:legacy",
+                "running",
+                false,
+                Some("legacy-track"),
+            ),
+            ("j", "chatgpt:closed", "running", false, Some("closed")),
+            (
+                "k",
+                "chatgpt:replacing",
+                "running",
+                false,
+                Some("replacing"),
+            ),
+            ("l", "chatgpt:missing", "running", false, Some("missing")),
+            (
+                "m",
+                "chatgpt:review",
+                "running",
+                false,
+                Some("follow-up-track"),
+            ),
+        ]
+        .into_iter()
+        .map(|(id, owner, phase, failure_only, conversation)| {
+            json!({"id":id,"owner":owner,"name":id,"phase":phase,
+                "argv":["/bin/true"],"failure_only":failure_only,"conversation":conversation})
+        })
+        .collect();
+        let streams = json!({
+            "review":{"mail_lifetime":"current","tracking_id":"follow-up-track"},
+            "legacy":{"tracking_id":"legacy-track"},
+            "closed":{"tracking_id":"closed","state":"closed"},
+            "replacing":{"tracking_id":"replacing","launch_pending":"next"},
+        });
+        let mut jobs: Vec<_> = raw.iter().filter_map(crate::provider_agents::job).collect();
+        assert_eq!(jobs.len(), raw.len());
+        let owners: Vec<_> = jobs
+            .iter()
+            .zip(&raw)
+            .filter_map(|(job, raw)| delegation_owner(job, raw, streams.as_object().unwrap()))
+            .collect();
+        assert_eq!(owners, ["lead", "lead", "chatgpt:review", "chatgpt:legacy"]);
+
+        let waits = BTreeMap::from([(
+            "job:a".to_owned(),
+            LockWait {
+                reason: "fixture lock".into(),
+                since: "2026-12-04T01:00:00Z".into(),
+            },
+        )]);
+        observe_job_locks(&mut jobs, &waits);
+        assert_eq!(jobs[0]["state"], "lock-waiting");
+        assert_eq!(jobs[0]["wait_reason"], "fixture lock");
+        assert_eq!(jobs[2]["state"], "running");
+        assert_eq!(jobs[2]["failure_only"], true);
+    }
+
+    #[test]
+    fn seat_started_follows_verified_refresh_chain_only() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute(
+            "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+            [],
+        )
+        .unwrap();
+        let put = |k: &str, v: Value| {
+            db.execute(
+                "INSERT INTO meta(key,value) VALUES(?,?)",
+                params![k, v.to_string()],
+            )
+            .unwrap();
+        };
+        put(
+            "agent-history:worker:1",
+            json!({"native_id":"n1","started":"2026-12-04T01:00:00Z"}),
+        );
+        put(
+            "agent-history:worker:2",
+            json!({"native_id":"n2","refresh_from":"n1","started":"2026-12-04T02:00:00Z"}),
+        );
+        // Ordinary worker (no refresh_from) has no seat_started.
+        assert!(
+            seat_started_for(&db, "worker", &json!({"started":"2026-12-04T03:00:00Z"}))
+                .unwrap()
+                .is_null()
+        );
+        // Multi-hop successor resolves to the original root start.
+        assert_eq!(
+            seat_started_for(
+                &db,
+                "worker",
+                &json!({"refresh_from":"n2","started":"2026-12-04T03:00:00Z"})
+            )
+            .unwrap(),
+            "2026-12-04T01:00:00+00:00"
+        );
+        // Broken chain returns null rather than guessing.
+        assert!(
+            seat_started_for(
+                &db,
+                "worker",
+                &json!({"refresh_from":"missing","started":"2026-12-04T03:00:00Z"})
+            )
+            .unwrap()
+            .is_null()
+        );
+        // Cyclic history returns null.
+        put(
+            "agent-history:loop:1",
+            json!({"native_id":"a","refresh_from":"b","started":"2026-12-04T01:00:00Z"}),
+        );
+        put(
+            "agent-history:loop:2",
+            json!({"native_id":"b","refresh_from":"a","started":"2026-12-04T02:00:00Z"}),
+        );
+        assert!(
+            seat_started_for(
+                &db,
+                "loop",
+                &json!({"refresh_from":"a","started":"2026-12-04T03:00:00Z"})
+            )
+            .unwrap()
+            .is_null()
+        );
+    }
+}
+
 // Index lookups for an archived view use the session native-id primary key
 // and the registry snapshot's meta key. Closed assignment/report text stays
 // in SQLite until a request names its owner.
@@ -202,19 +512,58 @@ fn closed_within(row: &Value, seconds: i64) -> bool {
         })
 }
 
+fn seat_started_for(db: &Connection, name: &str, row: &Value) -> Result<Value, Failure> {
+    let Some(mut prior) = row["refresh_from"].as_str().filter(|s| !s.is_empty()) else {
+        return Ok(Value::Null);
+    };
+    if !crew_web::dto::valid_name(name) {
+        return Ok(Value::Null);
+    }
+    let mut query = db
+        .prepare("SELECT value FROM meta WHERE key GLOB ?")
+        .map_err(failure)?;
+    let history: Vec<Value> = query
+        .query_map([format!("agent-history:{name}:*")], |r| {
+            r.get::<_, String>(0)
+        })
+        .map_err(failure)?
+        .filter_map(|r| r.ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()))
+        .collect();
+    let mut seen = BTreeSet::new();
+    let mut root: Option<&Value> = None;
+    for _ in 0..64 {
+        if !seen.insert(prior) {
+            return Ok(Value::Null);
+        }
+        let Some(prev) = history
+            .iter()
+            .find(|h| h["native_id"].as_str() == Some(prior))
+        else {
+            return Ok(Value::Null);
+        };
+        match prev["refresh_from"].as_str().filter(|s| !s.is_empty()) {
+            Some(next) => prior = next,
+            None => {
+                root = Some(prev);
+                break;
+            }
+        }
+    }
+    Ok(root
+        .map(|r| crate::provider_agents::time(&r["started"]))
+        .unwrap_or(Value::Null))
+}
+
 fn roster(db: &Connection) -> Result<Value, Failure> {
     let mut result = Map::new();
     let mut rows = db.prepare(
         "SELECT agent.key, CASE
-            WHEN agent.value ->> '$.status' IN ('closed','done')
+            WHEN agent.value ->> '$.status' IN ('closed','done','failed','stopped')
                 AND julianday(agent.value ->> '$.closed') < julianday('now','-5 minutes')
-            THEN json_object('closed',agent.value ->> '$.closed','status',agent.value ->> '$.status')
+            THEN json_object('closed',agent.value ->> '$.closed','started',agent.value ->> '$.started','status',agent.value ->> '$.status')
             ELSE agent.value END
          FROM meta JOIN json_each(meta.value) AS agent
-         WHERE meta.key='snapshot:agents.json' AND (
-            coalesce(agent.value ->> '$.status','') NOT IN ('closed','done')
-            OR julianday(agent.value ->> '$.closed') > julianday('now','-1 day')
-         )",
+         WHERE meta.key='snapshot:agents.json'",
     ).map_err(failure)?;
     for row in rows
         .query_map([], |row| {
@@ -223,7 +572,14 @@ fn roster(db: &Connection) -> Result<Value, Failure> {
         .map_err(failure)?
     {
         let (key, row) = row.map_err(failure)?;
-        result.insert(key, parse(row)?);
+        let mut parsed = parse(row)?;
+        if parsed["refresh_from"].is_string() {
+            let seat = seat_started_for(db, &key, &parsed)?;
+            if !seat.is_null() {
+                parsed["seat_started"] = seat;
+            }
+        }
+        result.insert(key, parsed);
     }
     Ok(result.into())
 }
@@ -244,6 +600,14 @@ fn archived_metadata(state: &Path, name: &str, id: Option<&str>) -> Result<Agent
         .flatten()
         .map(parse)
         .transpose()?;
+    if let Some(reg) = registry.as_mut()
+        && reg["refresh_from"].is_string()
+    {
+        let seat = seat_started_for(&tx, name, reg)?;
+        if !seat.is_null() {
+            reg["seat_started"] = seat;
+        }
+    }
     let mut native = None;
     if let Some(id) = id {
         let mut query = tx
@@ -284,18 +648,56 @@ fn cut(state: &Path) -> Result<Cut, Failure> {
         let (name, row) = row.map_err(failure)?;
         streams.insert(name, parse(row)?);
     }
-    docs.insert("streams".into(), Value::Object(streams));
+    // Read all active jobs and only the latest 32 terminal receipts. Do not load
+    // commands, paths or output for the unbounded historical inventory.
     let mut jobs = Vec::new();
-    for row in tx
-        .prepare("SELECT value FROM meta WHERE key GLOB 'detached-job:*'")
-        .map_err(failure)?
+    let mut delegated = BTreeMap::new();
+    let mut query = tx
+        .prepare(
+            "WITH jobs AS NOT MATERIALIZED (
+        SELECT value, CASE WHEN json_valid(value) THEN json_extract(value,'$.phase') IN ('queued','starting','running') END AS active
+        FROM meta WHERE key GLOB 'detached-job:*')
+        SELECT value FROM jobs WHERE active UNION ALL SELECT value FROM (
+        SELECT value FROM jobs WHERE NOT active
+        ORDER BY CASE WHEN json_valid(value) THEN json_extract(value,'$.finished_at') END DESC,
+        CASE WHEN json_valid(value) THEN json_extract(value,'$.id') END DESC LIMIT 32)",
+        )
+        .map_err(failure)?;
+    for row in query
         .query_map([], |r| r.get::<_, String>(0))
         .map_err(failure)?
     {
-        if let Some(job) = crate::provider_agents::job(&parse(row.map_err(failure)?)?) {
+        let Ok(raw) = row else { continue };
+        let Ok(raw) = crew_store::strict::parse(raw.as_bytes()) else {
+            continue;
+        };
+        if let Some(mut job) = crate::provider_agents::job(&raw) {
+            if let Some(owner) = delegation_owner(&job, &raw, &streams) {
+                *delegated.entry(owner.to_owned()).or_insert(0) += 1;
+            }
+            let id = raw["id"].as_str().unwrap();
+            if job["state"] == "running" {
+                // The observed byte count and last write refer only to the canonical
+                // job output. An empty file is created before launch and proves no activity.
+                let path = state.join("jobs").join(id).join("output.log");
+                if let Ok(meta) = path.symlink_metadata()
+                    && meta.is_file()
+                    && meta.len() > 0
+                {
+                    job["output_bytes"] = meta.len().into();
+                    job["last_activity"] = meta
+                        .modified()
+                        .ok()
+                        .map(chrono::DateTime::<chrono::Utc>::from)
+                        .map(|t| json!(t.to_rfc3339()))
+                        .unwrap_or_default();
+                }
+            }
             jobs.push(job);
         }
     }
+    drop(query);
+    docs.insert("streams".into(), Value::Object(streams));
     docs.insert("provider-jobs".into(), Value::Array(jobs));
 
     docs.insert("capacity".into(), setting(&tx, "snapshot:capacity.json")?);
@@ -346,6 +748,10 @@ fn cut(state: &Path) -> Result<Cut, Failure> {
     docs.insert("ledger".into(), ledger);
     docs.insert("task-inventory".into(), json!({"tasks":inventory_tasks}));
     let mut native = BTreeMap::new();
+    let mut holder_evidence = BTreeMap::new();
+    let mut wait_reasons = BTreeMap::new();
+    let now = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
+
     let mut records = BTreeMap::new();
     let mut archive = ArchiveCatalog::open()?;
     let mut sessions = tx
@@ -374,10 +780,22 @@ fn cut(state: &Path) -> Result<Cut, Failure> {
         let live = display.status == "running" || closed_within(&registry[name], 300);
         if live {
             native.insert(name.clone(), display.register(&mut registry[name]));
+            if display.status == "running"
+                && let Some(control) = display.path.parent()
+                && let Some(park) = crew_store::parked::evidence(control, &display.id)
+            {
+                let since = park["at_ms"]
+                    .as_i64()
+                    .and_then(chrono::DateTime::from_timestamp_millis)
+                    .map(|v| v.to_rfc3339());
+                holder_evidence.insert(name.clone(), json!({"state":"parked","started":null,"since":since,"heartbeat":null,"interval_seconds":null}));
+                wait_reasons.insert(name.clone(), "parked, handoff ready".into());
+            }
         } else {
             let closed = &registry[name]["closed"];
-            if closed_within(&registry[name], 86400) {
-                registry[name] = json!({"closed":closed,"status":display.status});
+            let started = &registry[name]["started"];
+            if closed.is_string() {
+                registry[name] = json!({"closed":closed,"started":started,"status":if registry[name]["status"] == "failed" { "failed" } else { display.status.as_str() }});
             } else {
                 registry.as_object_mut().unwrap().remove(name);
             }
@@ -400,6 +818,11 @@ fn cut(state: &Path) -> Result<Cut, Failure> {
     for (name, (path, vendor)) in external {
         if !native.contains_key(name) {
             let stream = state.join(path);
+            let (observation, reason) = seat_evidence(&stream, now);
+            holder_evidence.insert(name.into(), observation);
+            if let Some(reason) = reason {
+                wait_reasons.insert(name.into(), reason);
+            }
             if let Some(active) = active_seat_model(&stream) {
                 seat_models.insert(name.into(), active);
             }
@@ -412,6 +835,28 @@ fn cut(state: &Path) -> Result<Cut, Failure> {
                     live: true,
                 },
             );
+        }
+    }
+    {
+        let mut pending = tx.prepare(
+            "SELECT json_extract(e.metadata,'$.from'), json_extract(e.metadata,'$.to')
+             FROM events e JOIN mail m ON m.id=json_extract(e.metadata,'$.mail_id')
+             JOIN task_policy t ON t.id=json_extract(e.metadata,'$.next_task')
+             WHERE e.kind='direct_handoff' AND m.read_at IS NULL AND json_extract(t.row,'$.status')='active'
+             ORDER BY e.seq DESC LIMIT 200").map_err(failure)?;
+        for row in pending
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(failure)?
+        {
+            let (from, to) = row.map_err(failure)?;
+            if crew_web::dto::valid_name(&from) && crew_web::dto::valid_name(&to) {
+                wait_reasons
+                    .entry(from)
+                    .or_insert_with(|| "handed off, successor pending".into());
+                wait_reasons
+                    .entry(to)
+                    .or_insert_with(|| "waiting for handoff delivery confirmation".into());
+            }
         }
     }
     let model_states = crew_store::model_policy::live(state, &tx, &registry)
@@ -451,6 +896,9 @@ fn cut(state: &Path) -> Result<Cut, Failure> {
         records,
         archive,
         seat_models,
+        holder_evidence,
+        delegated,
+        wait_reasons,
         model_states,
         mail_counts,
         feed,
@@ -532,6 +980,14 @@ fn push_sql_row(out: &mut VecDeque<Value>, bytes: &mut usize, value: Value, full
 
 impl StoreObserver {
     pub fn open(config: Config, run: bool) -> Result<Arc<Self>, Failure> {
+        Self::open_with_lock_waits(config, run, |_| BTreeMap::new())
+    }
+
+    pub fn open_with_lock_waits(
+        config: Config,
+        run: bool,
+        lock_waits: fn(&Path) -> LockWaits,
+    ) -> Result<Arc<Self>, Failure> {
         let hub = Arc::new(Hub::new());
         let mut model = Model::new(config.clone(), hub.clone());
         model.store_mode = true;
@@ -547,6 +1003,8 @@ impl StoreObserver {
             health: Mutex::default(),
             metadata_ready: Condvar::new(),
             posts,
+            lock_waits,
+            lock_wait_cache: Mutex::new(None),
         });
         if run {
             // Validate the SQLite entry point before binding. The first complete
@@ -616,7 +1074,27 @@ impl StoreObserver {
         }
     }
 
-    fn install(&self, cut: Cut) -> Result<(), Failure> {
+    fn install(&self, mut cut: Cut) -> Result<(), Failure> {
+        let lock_waits = {
+            let mut cache = self.lock_wait_cache.lock().unwrap();
+            if cache
+                .as_ref()
+                .is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(2))
+            {
+                *cache = Some((Instant::now(), (self.lock_waits)(&self.state)));
+            }
+            cache
+                .as_ref()
+                .map(|(_, rows)| rows.clone())
+                .unwrap_or_default()
+        };
+        if let Some(jobs) = cut
+            .docs
+            .get_mut("provider-jobs")
+            .and_then(Value::as_array_mut)
+        {
+            observe_job_locks(jobs, &lock_waits);
+        }
         let mut journals = self.journals.lock().unwrap();
         let changed = journals.install(
             cut.records,
@@ -652,6 +1130,15 @@ impl StoreObserver {
         m.refresh_task_inventory(cut.inventory_identity_error);
         m.native = cut.native;
         m.seat_models = cut.seat_models;
+        m.holder_evidence = cut.holder_evidence;
+        m.wait_reasons = cut.wait_reasons;
+        m.wait_reasons.extend(
+            lock_waits
+                .into_iter()
+                .filter(|(key, _)| !key.starts_with("job:"))
+                .map(|(key, wait)| (key, wait.reason)),
+        );
+        m.delegated = cut.delegated;
         m.model_states = cut.model_states;
 
         for name in changed {

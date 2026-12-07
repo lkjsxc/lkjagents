@@ -3,6 +3,8 @@ import importlib.util
 import hashlib
 import io
 import json
+import os
+import socket
 from datetime import datetime, timezone
 from pathlib import Path
 import signal
@@ -38,6 +40,49 @@ def bridge(path):
 
 
 class NativeWakeFence(unittest.TestCase):
+    def test_terminal_turn_retires_only_its_pending_inbox_calls(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory)
+            holder = bridge(path)
+            holder.vendor = "codex"
+            holder.active = True
+            holder.active_turn = "old-turn"
+            holder.runtime_instance = "fixture"
+            holder.notification_shapes = {}
+            holder.control = path
+            holder.events_path = path / "events.jsonl"
+            holder.events = []
+            holder.seat_events = []
+            holder.seat_events_path = path / "seat-events.jsonl"
+            holder.config = {"included": False}
+            holder.interrupted = False
+            holder.read_codex_usage = lambda _: None
+            holder.record_auth = lambda *_: None
+            holder.seat = SimpleNamespace(handoff_ready=False, observe=lambda _: None, finish=lambda *_: None)
+            holder.sent = {}
+            holder.terminal_turns = set()
+            holder.pending = {
+                call: {"provider_id": call, "turn_id": turn, "done": threading.Event(), "result": None}
+                for call, turn in [("old-call", "old-turn"), ("new-call", "new-turn")]
+            }
+            holder.codex_mcp_calls = {"old-call": "old-turn", "old-unbound": "old-turn", "new-call": "new-turn"}
+            old = holder.pending["old-call"]
+
+            holder.codex_event({"method": "turn/completed", "params": {
+                "threadId": holder.native_id, "turn": {"id": "old-turn", "status": "completed"},
+            }})
+
+            self.assertEqual(holder.command({"op": "pending_calls"}), {
+                "outcome": "calls", "calls": [{"provider_id": "new-call", "turn_id": "new-turn"}],
+            })
+            self.assertTrue(old["done"].is_set())
+            self.assertTrue(old["result"]["isError"])
+            self.assertEqual(holder.codex_mcp_calls, {"new-call": "new-turn"})
+            self.assertEqual(holder.sent, {})
+            self.assertEqual(holder.command({"op": "payload", "provider_id": "old-call"}), {
+                "outcome": "refused", "reason": "native_caller_binding",
+            })
+
     def test_auth_expiry_requires_the_pinned_diagnostic(self):
         message = ("Your access token could not be refreshed because your refresh token was already used. "
                    "Please log out and sign in again.")
@@ -45,6 +90,42 @@ class NativeWakeFence(unittest.TestCase):
         self.assertTrue(native.codex_auth_expired({"message": message, "codexErrorInfo": "unauthorized"}, turn=True))
         self.assertFalse(native.codex_auth_expired({"message": "HTTP 401 Unauthorized"}))
         self.assertFalse(native.codex_auth_expired({"message": message, "codexErrorInfo": "other"}, turn=True))
+
+    def test_claude_stdio_peer_is_witnessed_before_first_inbox_and_replaced(self):
+        with TemporaryDirectory() as directory:
+            holder = bridge(Path(directory))
+            holder.control = Path(directory)
+            holder.native.pid = os.getpid()  # This fixture owns the direct stdio children.
+            holder.mcp_peer = None
+            path = holder.start_mcp()
+            self.addCleanup(holder.server.close)
+            def initialize():
+                child = subprocess.Popen(["/usr/bin/python3", str(ROOT / "bin/crew_native.py"),
+                                          "mcp", str(path)], stdin=subprocess.PIPE,
+                                         stdout=subprocess.PIPE, text=True)
+                try:
+                    child.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1,
+                                                  "method": "initialize"}) + "\n")
+                    child.stdin.flush()
+                    self.assertEqual(json.loads(child.stdout.readline())["result"]["serverInfo"]["name"], "crew")
+                    start = Path(f"/proc/{child.pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
+                    self.assertEqual(holder.mcp_peer, {"pid": child.pid, "start": start})
+                    return holder.mcp_peer.copy()
+                finally:
+                    child.stdin.close()
+                    child.wait(timeout=5)
+                    child.stdout.close()
+            first = initialize()
+            # A same-user process that isn't the owned stdio worker cannot
+            # overwrite the witness, even when it knows the socket path.
+            with socket.socket(socket.AF_UNIX) as client:
+                client.connect(str(path))
+                with client.makefile("rwb") as stream:
+                    stream.write(native.encoded({"op": "peer"}))
+                    stream.flush()
+                    self.assertEqual(json.loads(stream.readline()), {"registered": False})
+            self.assertEqual(holder.mcp_peer, first)
+            self.assertNotEqual(initialize(), first)
 
     def test_lost_ack_and_new_bridge_replay_write_only_one_prompt(self):
         with TemporaryDirectory() as directory:
@@ -93,6 +174,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
 import sys
 import time
 
@@ -103,11 +185,102 @@ if sys.argv[1:] == ["--version"]:
 def argument(name):
     return sys.argv[sys.argv.index(name) + 1]
 
-native = argument("--session-id")
+native = argument("--resume" if "--resume" in sys.argv else "--session-id")
 control = Path(os.environ["SYNTHETIC_CONTROL"])
 store = Path(os.environ["CREW_STATE"]) / "crew.db"
-print(json.dumps(dict(type="system", subtype="init", model=argument("--model"),
-                      permissionMode="bypassPermissions", cwd=os.getcwd(), session_id=native)), flush=True)
+inbox_case = os.environ.get("SYNTHETIC_INBOX_CASE")
+
+def init(cwd, mode="bypassPermissions"):
+    print(json.dumps(dict(type="system", subtype="init", model=argument("--model"),
+                          permissionMode=mode, cwd=str(cwd), session_id=native)), flush=True)
+
+def inbox(prompt, mid):
+    second = mid.endswith("-beta")
+    cwd = Path.cwd()
+    if second and inbox_case != "diagnostic":
+        cwd /= "web"
+        init(cwd, "default" if inbox_case == "wrong-mode" else "bypassPermissions")
+    slot = "2" if second else "1"
+    turn = "native-prompt-" + slot
+    caller = "toolu_fixture_" + slot
+    assistant_uuid = "assistant-" + slot
+    owner = dict(sessionId=native, isSidechain=False, version="2.1.330", cwd=str(cwd))
+    path = control.parent / "records" / (native + ".jsonl")
+
+    def append(*rows, path=path):
+        with path.open("a") as out:
+            for row in rows:
+                print(json.dumps(row), file=out)
+
+    block = dict(type="tool_use", id=caller, name="mcp__crew_fixture__inbox", input={})
+    message = dict(role="assistant", content=[block])
+    assistant = dict(type="assistant", uuid=assistant_uuid, parentUuid=prompt["uuid"],
+                     message=message, **owner)
+    append(dict(type="user", uuid=prompt["uuid"], promptId=turn, message=prompt["message"], **owner))
+    if second and inbox_case == "child":
+        append({**assistant, "isSidechain": True}, path=path.with_name("child.jsonl"))
+    else:
+        append(assistant)
+        if second and inbox_case in ("diagnostic", "both"):
+            append(dict(type="api-request-blob", message=message))
+        if second and inbox_case == "ambiguous":
+            append({**assistant, "uuid": "other-assistant"}, path=path.with_name("other.jsonl"))
+
+    mcp = json.loads(argument("--mcp-config"))["mcpServers"]["crew_fixture"]
+    call = dict(jsonrpc="2.0", id=1, method="tools/call",
+                params=dict(name="inbox", arguments={}, _meta={"claudecode/toolUseId": caller}))
+    proc = subprocess.run([mcp["command"], *mcp["args"]], input=json.dumps(call) + "\n",
+                          text=True, capture_output=True, timeout=15, check=True)
+    result = json.loads(proc.stdout)["result"]
+    if not result["isError"]:
+        with sqlite3.connect(store.as_uri() + "?mode=ro", uri=True) as db:
+            assert db.execute("SELECT native_id,turn_id,provider_id,state FROM attempts WHERE mail_id=?",
+                              (mid,)).fetchall() == [(native, turn, caller, "attempted")]
+        payload = json.loads(result["content"][0]["text"])["crew_mail"]
+        assert payload["mail_id"] == mid and payload["body"] == "Synthetic mail"
+        append(dict(type="user", uuid="result-" + slot, parentUuid=assistant_uuid,
+                    sourceToolAssistantUUID=assistant_uuid, promptId=turn, **owner,
+                    message=dict(role="user", content=[dict(type="tool_result", tool_use_id=caller,
+                                                           content=result["content"])])))
+    marker = control / "inbox-result.new"
+    marker.write_text(json.dumps({"isError": result["isError"]}))
+    marker.replace(control / ("inbox-" + mid + ".json"))
+
+
+def record(**fields):
+    with (control.parent / "records" / "parent.jsonl").open("a") as out:
+        print(json.dumps(dict(sessionId=native, isSidechain=False, version="2.1.330", **fields)), file=out)
+
+def drain(prompt_id):
+    mcp = json.loads(argument("--mcp-config"))["mcpServers"]["crew_fixture"]
+    parent = prompt_id
+    record(type="user", uuid=prompt_id, promptId=prompt_id, message=dict(role="user", content="fixture"))
+    for i in range(4):
+        call = f"{prompt_id}-call-{i}"
+        record(type="assistant", uuid=call, parentUuid=parent, message=dict(content=[
+            dict(type="tool_use", name="mcp__crew_fixture__inbox", id=call, input={})]))
+        query = dict(jsonrpc="2.0", id=i, method="tools/call", params=dict(
+            name="inbox", arguments={}, _meta={"claudecode/toolUseId": call}))
+        response = subprocess.check_output([mcp["command"], *mcp["args"]],
+                                           input=json.dumps(query)+"\n", text=True, timeout=20)
+        result = json.loads(response)["result"]
+        assert result["isError"] is False
+        text = result["content"][0]["text"]
+        payload = json.loads(text)
+        if payload.get("empty"):
+            break
+        mail = payload["crew_mail"]
+        with sqlite3.connect(store.as_uri() + "?mode=ro", uri=True) as db:
+            binding = db.execute("SELECT native_id,turn_id,provider_id,body_hash FROM attempts WHERE mail_id=?",
+                                 (mail["mail_id"],)).fetchone()
+            assert binding == (native, prompt_id, call, mail["body_hash"])
+        parent = f"{call}-result"
+        record(type="user", uuid=parent, parentUuid=call, sourceToolAssistantUUID=call, promptId=prompt_id,
+               message=dict(role="user", content=[dict(type="tool_result", tool_use_id=call, content=text)]))
+        with (control / "reads.jsonl").open("a") as out:
+            print(json.dumps([mail["mail_id"], prompt_id]), file=out)
+
+init(os.getcwd())
 for line in sys.stdin:
     prompt = json.loads(line)
     if prompt["type"] != "user":
@@ -123,6 +296,19 @@ for line in sys.stdin:
     release = control / prompt["uuid"]
     while not release.exists():
         time.sleep(.02)
+    if inbox_case:
+        inbox(prompt, wid.removeprefix("wake:"))
+    elif release.read_text() in ("handoff", "pull-handoff"):
+        if release.read_text() == "pull-handoff":
+            drain(prompt["uuid"])
+        Path(os.environ["CREW_NOTES_PATH"]).write_text("Fixture progress.\n")
+        Path(os.environ["CREW_HANDOFF_MARKER"]).touch()
+    elif release.read_text() in ("pull", "pull-hold"):
+        drain(prompt["uuid"])
+        if release.read_text() == "pull-hold":
+            (control / "drained").touch()
+            while not (control / "finish-turn").exists():
+                time.sleep(.02)
     print(json.dumps(dict(type="result", subtype="success", session_id=native)), flush=True)
 '''
 
@@ -136,12 +322,12 @@ class NativeWakeScheduling(unittest.TestCase):
         self.runtime.chmod(0o700)
         self.usage = UsageFixture(self.root / "adapters")
 
-    def holder(self, name, *, uncertain=None):
-        home = self.root / name
+    def holder(self, name, *, uncertain=None, inbox_case=None, lifetime=None, generation="g1"):
+        home = self.root / (lifetime or name)
         home.mkdir(mode=0o700)
         for path in (record := home / "records", control := home / "control"):
             path.mkdir(mode=0o700)
-        identity = f"native-{name}"
+        identity = f"native-{lifetime or name}"
         if uncertain:
             (control / "wakes.json").write_text(json.dumps({f"wake:{uncertain}": {
                 "native_id": identity, "text_sha256": hashlib.sha256(native.WAKE.encode()).hexdigest(),
@@ -150,7 +336,7 @@ class NativeWakeScheduling(unittest.TestCase):
         def digest(path):
             return hashlib.sha256(path.read_bytes()).hexdigest()
 
-        config = dict(provider="claude", model="claude-mythos-5-2", mode="bypassPermissions", generation="g1",
+        config = dict(provider="claude", model="claude-mythos-5-2", mode="bypassPermissions", generation=generation,
                       native_id=identity, cwd=str(home), record_root=str(record), control_dir=str(control),
                       runtime=str(self.runtime), runtime_sha256=digest(self.runtime), included=False,
                       output_sha256=digest(ROOT / "bin/crew_output.py"), instructions="Synthetic wake fixture.")
@@ -161,6 +347,8 @@ class NativeWakeScheduling(unittest.TestCase):
                                  "CREW_NAME": name, "CREW_NATIVE_CONFIG": json.dumps(config),
                                  "CREW_NATIVE_ADAPTER_SHA256": digest(ROOT / "bin/crew_native.py"),
                                  "SYNTHETIC_CONTROL": str(control)})
+        if inbox_case:
+            spec["environment"]["SYNTHETIC_INBOX_CASE"] = inbox_case
         template = home / "spec.json"
         template.write_text(json.dumps(spec))
         log = self.enterContext((home / "holder.log").open("w+"))
@@ -171,7 +359,7 @@ class NativeWakeScheduling(unittest.TestCase):
                 process.send_signal(signal.SIGTERM)
                 process.wait(timeout=8)
         self.addCleanup(cleanup)
-        return SimpleNamespace(spec=record / "launch-spec.json", control=control, identity=identity,
+        return SimpleNamespace(spec=record / "launch-spec.json", control=control, identity=identity, name=name,
                                endpoint=spec["endpoint"], process=process, record=record)
 
     def start(self, *holders):
@@ -183,8 +371,7 @@ class NativeWakeScheduling(unittest.TestCase):
         return core
 
     def send(self, core, holder, mid):
-        recipient = holder.identity.removeprefix("native-")
-        self.assertEqual(core.run("send", recipient, "Synthetic mail", "--from", "lead", "--id", mid)["outcome"], "admitted")
+        self.assertEqual(core.run("send", holder.name, "Synthetic mail", "--from", "lead", "--id", mid)["outcome"], "admitted")
 
     def prompts(self, holder):
         path = holder.control / "prompts.jsonl"
@@ -199,6 +386,56 @@ class NativeWakeScheduling(unittest.TestCase):
 
     def release(self, holder, prompt):
         (holder.control / prompt["uuid"]).touch()
+
+    def check_inbox_after_first_turn(self, inbox_case, *, refused=False):
+        holder = self.holder("worker", inbox_case=inbox_case)
+        core = self.start(holder)
+        core.seed_meta("snapshot:agents.json", {"worker": {"kind": "claude", "status": "running"}})
+        self.send(core, holder, "owned-inbox-mail-alpha")
+        first = self.delivered(core, holder, "owned-inbox-mail-alpha")
+        self.release(holder, first)
+        core.wait(lambda: core.sql("SELECT state FROM attempts WHERE mail_id='owned-inbox-mail-alpha'") ==
+                  [("consumed",)])
+        before = json.loads((holder.record / "holder.json").read_text())
+        self.send(core, holder, "owned-inbox-mail-beta")
+        pending = core.run("done", "--from", "worker", "Synthetic completion", ok=False)
+        self.assertEqual(json.loads(pending.stdout)["reason"], "unread_parent_mail")
+        second = self.delivered(core, holder, "owned-inbox-mail-beta")
+        self.assertEqual(second["pid"], first["pid"])
+        self.release(holder, second)
+        response = holder.control / "inbox-owned-inbox-mail-beta.json"
+        core.wait(response.exists)
+        self.assertEqual(json.loads(response.read_text()), {"isError": refused})
+        after = json.loads((holder.record / "holder.json").read_text())
+        self.assertEqual(after["runtime_instance"], before["runtime_instance"])
+        if refused:
+            self.assertEqual(core.sql("SELECT read_at FROM mail WHERE id='owned-inbox-mail-beta'"), [(None,)])
+            self.assertEqual(core.sql("SELECT state FROM attempts WHERE mail_id='owned-inbox-mail-beta'"), [])
+            core.wait(lambda: core.sql(
+                "SELECT 1 FROM events WHERE kind='receipt_alarm' "
+                "AND json_extract(metadata,'$.reason')='native_caller_binding'") == [(1,)])
+        else:
+            core.wait(lambda: core.sql("SELECT state FROM attempts WHERE mail_id='owned-inbox-mail-beta'") ==
+                      [("consumed",)])
+            self.assertEqual(core.run("done", "--from", "worker", "Synthetic completion")["outcome"], "done")
+
+    def test_inbox_after_claude_changes_working_directory(self):
+        self.check_inbox_after_first_turn("cwd")
+
+    def test_inbox_with_a_diagnostic_copy_of_its_call(self):
+        self.check_inbox_after_first_turn("diagnostic")
+
+    def test_inbox_and_done_with_both_live_refusal_conditions(self):
+        self.check_inbox_after_first_turn("both")
+
+    def test_inbox_refuses_changed_permission_mode(self):
+        self.check_inbox_after_first_turn("wrong-mode", refused=True)
+
+    def test_inbox_refuses_a_child_tool_call(self):
+        self.check_inbox_after_first_turn("child", refused=True)
+
+    def test_inbox_refuses_two_native_assistant_records_for_one_call(self):
+        self.check_inbox_after_first_turn("ambiguous", refused=True)
 
     def test_pending_during_claude_turn_survives_restart_and_pacing_change(self):
         holder = self.holder("parent")
@@ -226,6 +463,126 @@ class NativeWakeScheduling(unittest.TestCase):
         self.delivered(core, holder, "later")
         self.assertEqual(self.wake(core, "stuck"), [(holder.identity, 0)])
         self.assertEqual([row["wid"] for row in self.prompts(holder)], ["wake:later"])
+
+    def test_handoff_rewakes_unpulled_mail_on_the_successor_in_fifo_order(self):
+        old = self.holder("worker", lifetime="outgoing")
+        core = self.start(old)
+        self.send(core, old, "z-before-handoff")
+        first = self.delivered(core, old, "z-before-handoff")
+        self.send(core, old, "a-before-handoff")
+        core.wait(lambda: self.wake(core, "a-before-handoff") == [(old.identity, 0)])
+        (old.control / first["uuid"]).write_text("handoff")
+        events = old.control / "seat-events.jsonl"
+        core.wait(lambda: events.exists() and '"kind":"seat_handoff"' in events.read_text())
+        self.send(core, old, "late-after-handoff")
+        core.wait(lambda: bool(self.wake(core, "late-after-handoff")))
+        self.assertEqual(self.prompts(old), [first])
+        self.assertEqual(core.sql("SELECT id FROM attempts"), [])
+
+        with core.stopped():
+            old.process.terminate()
+            old.process.wait(timeout=8)
+            # The disposable supervisor supplies the closed-generation outcome of crew close.
+            core.sql("UPDATE sessions SET state='closed' WHERE native_id=?", (old.identity,), write=True)
+            core.sql("UPDATE principals SET state='closed' WHERE name=?", (old.name,), write=True)
+            new = self.holder("worker", lifetime="successor")
+            config = json.loads(core.config.read_text())
+            core.config.write_text(json.dumps({**config, "sessions": [str(new.spec)]}))
+
+        wake = self.delivered(core, new, "z-before-handoff")
+        self.assertEqual(self.prompts(new), [wake])
+        notes = (old.control.parent / "handoff-notes.md").read_text()
+        self.assertIn('["z-before-handoff", "a-before-handoff"]', notes)
+        self.assertTrue(notes.startswith("Fixture progress.\n"))
+        # Allow the queued admissions to claim before draining in the first wake turn.
+        core.wait(lambda: self.wake(core, "late-after-handoff") == [(new.identity, 0)])
+        (new.control / wake["uuid"]).write_text("pull")
+        ids = ["z-before-handoff", "a-before-handoff", "late-after-handoff"]
+        query = "SELECT id,delivery,consuming_native_id FROM mail WHERE recipient='worker' ORDER BY rowid"
+        expected = [(mid, "consumed", new.identity) for mid in ids]
+        core.wait(lambda: core.sql(query) == expected, seconds=15)
+        with core.stopped():
+            pass
+        self.assertEqual(core.sql(query), expected)
+        reads = (new.control / "reads.jsonl").read_text().splitlines()
+        self.assertEqual([json.loads(row) for row in reads], [[mid, wake["uuid"]] for mid in ids])
+        self.assertEqual(self.prompts(new), [wake])
+        self.assertEqual(core.sql("SELECT count(*) FROM attempts"), [(3,)])
+        archived = [json.loads(row) for row, in core.sql("SELECT value FROM meta WHERE key GLOB 'retired-wake:*'")]
+        self.assertEqual({row["native_id"] for row in archived}, {old.identity})
+        self.assertTrue(next(row for row in archived if row["id"] == "wake:z-before-handoff")["delivered_at"])
+
+    def test_parked_claude_successor_reads_bootstrap_and_trigger_in_one_turn(self):
+        old = self.holder("worker", lifetime="parked")
+        core = self.start(old)
+        core.seed_meta("snapshot:agents.json", {"worker": {"kind": "claude", "status": "running", "parent": "lead"}})
+        self.send(core, old, "initial")
+        first = self.delivered(core, old, "initial")
+        (old.control / first["uuid"]).write_text("pull-handoff")
+        core.wait(lambda: core.sql("SELECT delivery FROM mail WHERE id='initial'") == [("consumed",)])
+        events = old.control / "seat-events.jsonl"
+        core.wait(lambda: events.exists() and '"kind":"seat_handoff"' in events.read_text())
+        self.assertEqual(core.run("send", old.name, "FYI only", "--from", "lead", "--kind", "fyi",
+                                  "--id", "passive")["outcome"], "admitted")
+        self.assertEqual(self.wake(core, "passive"), [])
+        self.send(core, old, "trigger")
+        core.wait(lambda: bool(self.wake(core, "trigger")))
+        self.assertEqual(self.prompts(old), [first])
+
+        # The disposable supervisor supplies the publication/registration boundary
+        # (the Rust refresh test exercises publish_successor and its replay).
+        # No systemd or incumbent state is needed for this real MCP receipt test.
+        with core.stopped():
+            old.process.terminate()
+            old.process.wait(timeout=8)
+            core.sql("UPDATE sessions SET state='closed' WHERE native_id=?", (old.identity,), write=True)
+            core.sql("UPDATE principals SET state='admitted' WHERE name=?", (old.name,), write=True)
+            new = self.holder("worker", lifetime="resumed", generation="g-next")
+            config = json.loads(core.config.read_text())
+            core.config.write_text(json.dumps({**config, "sessions": [str(new.spec)]}))
+            core.seed_meta("snapshot:agents.json", {"worker": {"kind": "claude", "status": "running",
+                "parent": "lead", "native_id": new.identity, "generation": "g-next", "spawn_request": "next"}})
+            plan = {"native_id": old.identity, "recipient": "worker", "state": "launching",
+                    "park_mail": "trigger", "bootstrap_id": "next:bootstrap", "next_generation": "g-next",
+                    "spawn_request": "next"}
+            core.seed_meta("native-policy:refresh:" + hashlib.sha256(old.identity.encode()).hexdigest(), plan)
+            body = "Resume the assignment and pull the pending parent mail."
+            row = {"id": "next:bootstrap", "from": "crew-core", "to": "worker", "text": body,
+                   "admitted_at": datetime.now(timezone.utc).isoformat()}
+            core.sql("INSERT INTO mail(id,recipient,row,body_hash,delivery) VALUES(?,?,?,?,'admitted')",
+                     (row["id"], row["to"], json.dumps(row), hashlib.sha256(body.encode()).hexdigest()), write=True)
+
+        pending = core.run("done", "--from", "worker", "Not yet", ok=False)
+        self.assertEqual(json.loads(pending.stdout)["reason"], "unread_parent_mail")
+        wake = core.wait(lambda: next(iter(self.prompts(new)), None), seconds=12)
+        self.assertEqual(wake["wid"], "wake:trigger")
+        core.wait(lambda: self.wake(core, "trigger") == [(new.identity, 1)])
+        self.assertEqual(self.wake(core, "next:bootstrap"), [])
+        (new.control / wake["uuid"]).write_text("pull-hold")
+        core.wait((new.control / "drained").exists, seconds=20)
+        query = "SELECT mail_id,state,native_id,turn_id FROM attempts WHERE mail_id IN ('next:bootstrap','trigger') ORDER BY mail_id"
+        expected = [(mid, "accepted", new.identity, wake["uuid"]) for mid in ("next:bootstrap", "trigger")]
+        core.wait(lambda: core.sql(query) == expected, seconds=10)
+        claims = [json.loads(value) for value, in core.sql(
+            "SELECT value FROM meta WHERE key GLOB 'claude-wake:*' AND json_extract(value,'$.native_id')=?",
+            (new.identity,))]
+        self.assertEqual([(row["mail_id"], row["stage"]) for row in claims], [("trigger", "claimed")])
+        reads = lambda holder: [json.loads(row) for row in (holder.control / "reads.jsonl").read_text().splitlines()]
+        self.assertEqual(reads(old), [["initial", first["uuid"]]])
+        self.assertEqual(reads(new), [[mid, wake["uuid"]] for mid in ("next:bootstrap", "trigger", "passive")])
+        self.assertEqual(core.run("done", "--from", "worker", "Synthetic completion")["outcome"], "done")
+
+        # Reattach in the same active turn; accepted attempts remain fenced.
+        with core.stopped():
+            pass
+        self.assertEqual(core.sql(query), expected)
+        (new.control / "finish-turn").touch()
+        consumed = [(mid, "consumed", native_id, turn) for mid, _, native_id, turn in expected]
+        core.wait(lambda: core.sql(query) == consumed, seconds=10)
+        self.assertEqual(self.prompts(new), [wake])
+        self.assertEqual(reads(new), [[mid, wake["uuid"]] for mid in ("next:bootstrap", "trigger", "passive")])
+        self.assertEqual(core.sql("SELECT count(*) FROM attempts WHERE mail_id='trigger'"), [(1,)])
+        self.assertEqual(core.sql("SELECT consuming_native_id FROM mail WHERE id='trigger'"), [(new.identity,)])
 
     def test_closed_generation_rebinds_and_conflicting_seat_does_not_stall_other_wakes(self):
         bad = self.holder("bad")
@@ -264,14 +621,15 @@ class NativeWakeScheduling(unittest.TestCase):
         with core.stopped():
             config = json.loads(core.config.read_text())
             core.config.write_text(json.dumps({**config, "detached_jobs": True}))
-            job = self.root / "job"
-            job.mkdir()
+            job_id = hashlib.sha256(b"owned-detached-job").hexdigest()
+            job = self.state / "jobs" / job_id
+            job.mkdir(parents=True)
             (job / "exit.json").write_text(json.dumps(dict(result="success", exit_code=0)))
             core.seed_meta("detached-job:parent:example", dict(
-                id="owned-detached-job", owner="parent", name="example", unit="owned-example.service",
+                id=job_id, owner="parent", name="example", unit=f"crew-job-{job_id}.service",
                 worktree=str(self.root), log_path=str(job / "output.log"), argv=["/usr/bin/true"], phase="running",
                 stop_requested=False, admitted_at=datetime.now(timezone.utc).isoformat(), boot=None))
-        second = self.delivered(core, parent, "job:owned-detached-job")
+        second = self.delivered(core, parent, f"job:{job_id}")
         self.release(parent, second)
 
         result = core.callback("stream-observe", {"name": "research", "tracking_id": "owned", "observation": {

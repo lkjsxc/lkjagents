@@ -15,7 +15,7 @@ export function otherTabs(store: WmStore, current: number): { tab: string; title
       // Unvisited presets are possible new tabs, not open tabs.
       const root = stored === undefined ? null : parseLayout(stored);
       if (!root) return [];
-      return views(root)
+      return [...new Set(views(root))]
         .filter((tab) => kindOf(tab) !== NEW_TAB)
         .map((tab) => ({ tab, workspace: n, title: loadViewState<{ title: string }>(`${n}:${tab}`).title || titleOf(tab) }));
     });

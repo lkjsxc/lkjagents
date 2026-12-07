@@ -49,10 +49,11 @@ impl Fixture {
     }
 
     fn close(&mut self) {
-        assert_eq!(
-            self.command(json!({"op":"close","name":"chatgpt:fixture"}))["outcome"],
-            "closed"
-        );
+        let result = self.command(json!({"op":"close","name":"chatgpt:fixture"}));
+        assert!(matches!(
+            result["outcome"].as_str(),
+            Some("closed" | "stopping" | "still_running")
+        ));
         assert_eq!(self.row()["state"], "closed");
         let principal: String = self
             .core
@@ -104,6 +105,54 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn core_job_receipt_routes_to_inbox_after_stream_completion() {
+    use crew_store::mail::Kind;
+
+    let f = Fixture::new("job-receipt-routing");
+    f.seed("done");
+    let db = f.core.receipt.database();
+    put_meta(
+        db,
+        "automation-config",
+        &json!({"enabled":true,"workspace_open":true}),
+    )
+    .unwrap();
+    let route = |id: &str| -> String {
+        db.query_row(
+            "SELECT json_extract(row,'$.delivery_route') FROM mail WHERE id=?",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    let post = |id, sender, kind| {
+        super::post(
+            db,
+            id,
+            "chatgpt:fixture",
+            sender,
+            "Fixture mail",
+            &stamp(NOW).unwrap(),
+            kind,
+        )
+        .unwrap()
+    };
+    post("job:after-done", "core", Kind::Done);
+    assert_eq!(route("job:after-done"), "inbox");
+    assert_eq!(f.row()["state"], "done");
+    assert!(!crate::stream_mail::waiting(db, "fixture", &f.row()).unwrap());
+
+    post("child-done", "child", Kind::Done);
+    assert_eq!(route("child-done"), "chatgpt_prompt");
+    post("lead-instruction", "lead", Kind::Question);
+    assert_eq!(route("lead-instruction"), "chatgpt_prompt");
+
+    f.seed("working");
+    post("job:while-working", "core", Kind::Done);
+    assert_eq!(route("job:while-working"), "chatgpt_prompt");
+}
+
+#[test]
 fn close_running_stream_keeps_late_completion_quiet_and_pauses_its_task() {
     let mut f = Fixture::new("running");
     f.seed("working");
@@ -133,8 +182,10 @@ fn close_running_stream_keeps_late_completion_quiet_and_pauses_its_task() {
     let task: Value = serde_json::from_str(&task).unwrap();
     assert_eq!(task["status"], "paused");
     assert_eq!(task["pause_reason"], "worker_closed");
-    f.command(json!({"op":"done","from":"chatgpt:fixture","summary":"late final answer"}));
-    assert_eq!(f.row()["summary"], "late final answer");
+    let report = f.command(json!({"op":"done","from":"chatgpt:fixture",
+        "sender_conversation":"original","summary":"late final answer"}));
+    assert_eq!(report["outcome"], "late_report");
+    assert!(f.row()["summary"].is_null());
     f.close();
     assert_eq!(f.row()["closed"], closed_at);
     assert_eq!(f.watch_mail(), 0);
@@ -478,6 +529,32 @@ fn launch_readback(launch: &Value, url: &str, at: i64) -> Value {
     json!({"op":"stream_reconcile","name":"fixture","kind":"launch","launch":launch,
         "prompt_sha256":"a".repeat(64),"readback":{"url":url,"state":"working","user_message_id":"saved-user",
             "observed_at":stamp(at).unwrap()}})
+}
+
+#[test]
+fn launch_settlement_preserves_a_completion_from_its_saved_conversation() {
+    for confirmed in [true, false] {
+        let mut f = Fixture::new(&format!("early-done-{confirmed}"));
+        f.seed("stopped");
+        let launch = attempted_launch(&mut f);
+        f.command(json!({"op":"stream_locator","launch":launch,"url":SAVED}));
+        assert_eq!(f.row()["tracking_id"], launch);
+        let done = f.command(json!({"op":"done","from":"chatgpt:fixture",
+            "sender_conversation":launch,"summary":"Finished before dispatch settled."}));
+        assert_eq!(done["outcome"], "done");
+        let effect = f.command(json!({"op":"stream_result","launch":launch,
+            "result":{"ok":confirmed,"url":SAVED}}));
+        assert_eq!(effect["state"], "done");
+        if !confirmed {
+            let replay = f.command(launch_readback(&launch, SAVED, NOW));
+            assert_eq!(replay["state"], "done");
+        }
+        let row = f.row();
+        assert!(row["launch_pending"].is_null());
+        assert_eq!(row["state"], "done");
+        assert_eq!(row["hold"], false);
+        assert_eq!(row["summary"], "Finished before dispatch settled.");
+    }
 }
 
 #[test]

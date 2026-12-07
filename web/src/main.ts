@@ -37,8 +37,7 @@ const conn = h("span", { class: "conn", "data-conn": "loading", role: "status" }
 const title = h("span", { class: "page-title" });
 const brand = h("button", { type: "button", class: "brand", "aria-haspopup": "menu", title: "lkjagents menu" }, "lkjagents");
 const searchBtn = h("button", { type: "button", class: "tbtn find", title: "Find a tab (O)", "aria-label": "Find a tab" }, svgIcon("search"));
-const postBtn = h("a", { href: href("post"), "data-nav": "post", class: "tbtn post-nav", title: "Post (N)", "aria-label": "Post", hidden: true }, svgIcon("post"));
-const timelineBtn = h("a", { href: href("timeline"), "data-nav": "timeline", class: "tbtn post-nav", title: "Concierge", "aria-label": "Concierge", hidden: true }, svgIcon("timeline"));
+const timelineBtn = h("a", { href: href("timeline"), "data-nav": "timeline", class: "tbtn post-nav", title: "Concierge (N)", "aria-label": "Concierge", hidden: true }, svgIcon("timeline"));
 const pages = h("nav", { class: "pagelinks", "aria-label": "Views" }, PAGES.map((p) => link(p.id, p.label)));
 const bar = h("header", { class: "topbar" }, brand);
 const root = h("div", { class: "wm" });
@@ -69,7 +68,7 @@ function onFront(f: Front | null): void {
   const kind = f ? kindOf(f.tab) : "";
   const page = kind === "agent" ? "agents" : kind;
   for (const a of document.querySelectorAll<HTMLElement>("[data-nav]")) {
-    const on = a.dataset.nav === page || (a.dataset.nav === "more" && (MORE_PAGES.includes(page) || (ownerPostAvailable() && (page === "ledger" || page === "feed"))) && a.closest(".bottombar") !== null);
+    const on = a.dataset.nav === page || (a.dataset.nav === "more" && (MORE_PAGES.includes(page) || (ownerPostAvailable() && page === "ledger")) && a.closest(".bottombar") !== null);
     a.classList.toggle("active", on);
     if (on) a.setAttribute("aria-current", "page");
     else a.removeAttribute("aria-current");
@@ -107,7 +106,7 @@ const pick = (n: number): void => {
   update();
 };
 const spaces = createSpacesBar(pick);
-bar.append(spaces.el, pages, title, h("span", { class: "grow" }), timelineBtn, postBtn, searchBtn, conn);
+bar.append(spaces.el, pages, title, h("span", { class: "grow" }), timelineBtn, searchBtn, conn);
 
 brand.addEventListener("click", () =>
   openMenu(layer, brand, [
@@ -124,16 +123,18 @@ document.addEventListener("click", (e) => {
   const go = a.dataset.nav;
   if (go && !e.shiftKey) {
     e.preventDefault();
-    const again = kindOf(ctl?.front()?.tab ?? "") === "post";
+    const again = kindOf(ctl?.front()?.tab ?? "") === "timeline";
     ctl?.go(go);
-    if (go === "post" && (!narrow.matches || again)) focusPost();
+    if (go === "timeline" && (!narrow.matches || again)) focusComposer();
     return;
   }
   // Shift-click splits the link's tab off to the right of the tile it was clicked in.
   const route = parseHash(a.getAttribute("href") ?? "");
-  if (e.shiftKey && route) {
+  const separate = a.hasAttribute("data-open-tab");
+  if ((e.shiftKey || separate) && route && ctl) {
     e.preventDefault();
-    ctl?.navigate(route, { split: true });
+    if (separate && location.hash !== routeHash(route)) history.pushState(null, "", routeHash(route));
+    ctl.navigate(route, { split: e.shiftKey, separate });
   }
 });
 window.addEventListener("hashchange", () => {
@@ -146,8 +147,8 @@ window.addEventListener(
     if (typing(e)) return;
     if (ownerPostAvailable() && pressed(e, "post")) {
       e.preventDefault();
-      ctl?.go("post");
-      focusPost();
+      ctl?.go("timeline");
+      focusComposer();
       return;
     }
     const n = pressedAt(e, "workspace");
@@ -160,25 +161,39 @@ onConnChange(renderConn);
 
 // The address the page was opened at, read before the first render makes the hash follow the tab in front.
 const initial = parseHash(location.hash);
-function focusPost(): void {
+function focusComposer(): void {
   const tab = ctl?.front()?.tab ?? "";
-  const field = root.querySelector<HTMLTextAreaElement>('.view[data-tab="' + CSS.escape(tab) + '"] textarea');
-  field?.closest(".post-page")?.querySelector("[data-post-scroll]")?.scrollTo({ top: 0 });
+  const field = root.querySelector<HTMLTextAreaElement>('.view[data-tab="' + CSS.escape(tab) + '"] [data-post-compose]');
   field?.focus({ preventScroll: true });
 }
+const vv = window.visualViewport;
+const syncViewport = (): void => {
+  if (!vv) return;
+  const kb = narrow.matches && window.innerHeight - vv.height > 120;
+  document.documentElement.classList.toggle("kbd-open", kb);
+  if (kb) {
+    app.style.setProperty("--vvh", `${Math.round(vv.height)}px`);
+    app.style.setProperty("--vvtop", `${Math.round(vv.offsetTop)}px`);
+  } else {
+    app.style.removeProperty("--vvh");
+    app.style.removeProperty("--vvtop");
+  }
+};
+vv?.addEventListener("resize", syncViewport);
+vv?.addEventListener("scroll", syncViewport);
+narrow.addEventListener("change", syncViewport);
 document.body.appendChild(app);
 renderConn();
 void Promise.all([loadCapabilities(), startSharedTabs({ navigate: (route) => ctl?.navigate(route) })]).then(() => {
   if (sharedTabsAvailable()) pages.insertBefore(link("files", "Files"), pages.querySelector('[data-nav="board"]'));
   if (ownerPostAvailable()) {
-    postBtn.hidden = false;
     timelineBtn.hidden = false;
-    // The owner's two places sit around the middle of the phone bar; Feed moves to More.
-    bottombar.replaceChildren(...["agents", "timeline", "post", "mail", "more"].map((id) =>
-      link(id, id === "post" ? "Post" : id === "timeline" ? "Concierge" : id === "more" ? "More" : PAGES.find((p) => p.id === id)!.label)));
+    // Concierge takes a primary slot on the phone bar; Ledger moves to More.
+    bottombar.replaceChildren(...["agents", "timeline", "feed", "mail", "more"].map((id) =>
+      link(id, id === "timeline" ? "Concierge" : id === "more" ? "More" : PAGES.find((p) => p.id === id)!.label)));
   }
   onOutboxChange(() => {
-    for (const link of document.querySelectorAll('[data-nav="post"]')) link.classList.toggle("has-pending", notSentCount() > 0);
+    for (const link of document.querySelectorAll('[data-nav="timeline"]')) link.classList.toggle("has-pending", notSentCount() > 0);
   });
   resumeOutboxes();
   update();

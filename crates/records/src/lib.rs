@@ -742,6 +742,9 @@ pub fn turn_usage(provider: &str, value: &Value) -> Option<TurnUsage> {
             &["cache_read_input_tokens", "cache_creation_input_tokens"],
         ),
         "codex" if kind(value) == "turn.completed" => usage_sum(&value["usage"], &[]),
+        "codex" if kind(value) == "token_usage_record" => value
+            .pointer("/payload/turn_token_usage/total_tokens")
+            .and_then(Value::as_u64),
         // A Codex rollout sample needs an earlier sample of the same native
         // conversation. Its last-request and context figures cannot substitute.
         "codex" if kind(value) == "event_msg" && value["payload"]["type"] == "token_count" => {

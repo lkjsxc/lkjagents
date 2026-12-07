@@ -42,7 +42,7 @@ export interface RecordState {
   lines: number;
   last_line_at: string | null;
   turn: { state: "in_turn" | "idle" | "unknown"; since: string | null };
-  open_tool: { name: string; input: string; since: string | null } | null;
+  open_tool: { name: string; input?: string; since: string | null } | null;
   context_tokens: number | null;
   mode: { value: string; ok: boolean; at: string | null } | null;
 }
@@ -55,12 +55,18 @@ export interface ProviderAgent {
   state: string | null;
   parent: string | null;
   started: string | null;
+  wait_started?: string | null;
   last_activity: string | null;
   task: string | null;
   url: string | null;
+  /** Sanitized, observed wait reason; never inferred from an active service. */
+  wait_reason?: string | null;
+  /** Outstanding completion-reporting jobs, not evidence of a blocked turn. */
+  active_detached_jobs?: number;
 }
 
 export interface AgentRow extends ProviderAgent {
+  waiting_on_job?: boolean;
   name: string;
   kind: "claude" | "claude-api" | "codex" | "pi" | "agy" | null;
   model: string | null;
@@ -70,8 +76,11 @@ export interface AgentRow extends ProviderAgent {
   parent: string | null;
   cwd?: string | null;
   registry: { status: string; started: string | null; closed: string | null } | null;
+  /** Original seat start time when this row is a verified restarted successor. */
+  seat_started?: string | null;
   native: NativeSession | null;
   external: boolean;
+  holder?: { state: "running" | "idle" | "waiting" | "stopped" | "stale" | "unobserved" | "parked"; since: string | null; heartbeat: string | null; interval_seconds: number | null; started?: string | null } | null;
   record: RecordState | null;
   mail: { unread: number; total: number } | null;
 }
@@ -124,6 +133,7 @@ export interface RecordLine {
 export interface StreamRow extends ProviderAgent {
   name: string;
   beat: string | null;
+  closed?: string | null;
   last_observed: string | null;
   task_ref: string | null;
   mode?: string | null;
@@ -189,8 +199,12 @@ export interface Mailbox {
 }
 
 export interface ProviderJob extends ProviderAgent {
+  finished_at?: string | null;
+  exit_code?: number | null;
+  output_bytes?: number | null;
   name: string;
   job_name: string;
+  route?: string | null;
 }
 
 export type RosterList = "agents" | "streams" | "jobs" | "closed_recent";
@@ -201,7 +215,7 @@ export interface AgentsData {
   jobs: ProviderJob[];
   before: Record<RosterList, string | null>;
   totals: Record<RosterList, number>;
-  closed_recent: { name: string; closed: string }[];
+  closed_recent: { name: string; started?: string | null; closed: string; state?: string }[];
 }
 
 export interface GeminiRun extends ProviderAgent {

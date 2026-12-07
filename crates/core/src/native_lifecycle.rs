@@ -2,7 +2,7 @@
 use crate::{
     Core, Error, Result,
     commands::{meta, post, put_meta},
-    hash,
+    hash, stamp,
 };
 use crew_session::{
     CODEX_AUTH_EXIT, CODEX_AUTH_EXPIRED, Client, LAUNCH_CONFIG_EXIT, LaunchSpec, NativeHealth,
@@ -115,6 +115,48 @@ struct LaunchExit {
     runtime_instance: String,
     status: i32,
     at_ms: i64,
+    error: Option<String>,
+}
+
+fn spawn_notice_key(request: &str) -> String {
+    format!("spawn-not-started:{}", hash(request))
+}
+
+pub(super) fn spawn_notice(db: &Connection, row: &Value, reason: &str, ms: i64) -> Result<()> {
+    let request = crate::commands::text(row, "spawn_request")?;
+    let name = crate::commands::text(row, "name")?;
+    let key = spawn_notice_key(request);
+    if !meta(db, &key, Value::Null)?.is_null() {
+        return Ok(());
+    }
+    let at = stamp(ms)?;
+    let parent = row["parent"].as_str().unwrap_or("lead");
+    let reason: String = reason
+        .lines()
+        .next()
+        .unwrap_or("startup failed")
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(1024)
+        .collect();
+    let body = format!("Worker {name} did not start (request {request}).\n{reason}");
+    post(
+        db,
+        &key,
+        parent,
+        "crew-core",
+        &body,
+        &at,
+        crew_store::mail::Kind::Blocked,
+    )?;
+    crew_store::mail::alarm_once(
+        db,
+        &key,
+        "spawn_not_started",
+        &json!({"name":name,"request_id":request,"reason":reason}),
+        &at,
+    )?;
+    Ok(())
 }
 
 impl Core {
@@ -186,6 +228,192 @@ impl Core {
         Ok(())
     }
 
+    pub(crate) fn pending_spawn_failures(&self, registry: &Value) -> Result<Vec<Value>> {
+        let mut query = self.receipt.database().prepare(
+            "SELECT json_extract(e.metadata,'$.reason') FROM native_lifecycle AS n
+             JOIN meta AS m ON m.key=? JOIN events AS e ON e.seq=CAST(m.value AS INTEGER)
+             WHERE n.spawn_request=? AND n.generation=? AND n.started_at_ms IS NULL",
+        )?;
+        let mut result = Vec::new();
+        for (name, row) in registry.as_object().into_iter().flatten() {
+            if !matches!(row["status"].as_str(), Some("admitted" | "running")) {
+                continue;
+            }
+            let Some(request) = row["spawn_request"].as_str() else {
+                continue;
+            };
+            let reason: Option<String> = query
+                .query_row(
+                    params![
+                        spawn_notice_key(request),
+                        request,
+                        row["generation"].as_str()
+                    ],
+                    |record| record.get(0),
+                )
+                .optional()?;
+            if let Some(reason) = reason {
+                result.push(json!({"name":name,"outcome":"spawn_not_started",
+                    "request_id":request,"reason":reason}));
+            }
+        }
+        Ok(result)
+    }
+
+    pub(crate) fn spawn_startup_problem(
+        &mut self,
+        row: &Value,
+        reason: &str,
+        notify: bool,
+    ) -> Result<bool> {
+        let request = crate::commands::text(row, "spawn_request")?;
+        let generation = crate::commands::text(row, "generation")?;
+        let previous: Option<bool> = self
+            .receipt
+            .database()
+            .query_row(
+                "SELECT n.started_at_ms IS NULL AND json_extract(e.metadata,'$.reason')=?
+             FROM native_lifecycle AS n
+             JOIN meta AS m ON m.key=? JOIN events AS e ON e.seq=CAST(m.value AS INTEGER)
+             WHERE n.spawn_request=? AND n.generation=?",
+                params![reason, spawn_notice_key(request), request, generation],
+                |record| record.get(0),
+            )
+            .optional()?;
+        if let Some(covered) = previous {
+            return Ok(covered);
+        }
+        let ms = self.clock.now_ms();
+        let tx = self
+            .receipt
+            .database_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "UPDATE native_lifecycle SET state='failed',failure=?
+             WHERE spawn_request=? AND generation=? AND started_at_ms IS NULL
+               AND (last_seen_ms IS NULL OR :notify)",
+            params![reason, request, generation, notify],
+        )?;
+        let noticed = notify && changed > 0;
+        if noticed {
+            spawn_notice(&tx, row, reason, ms)?;
+        }
+        tx.commit()?;
+        Ok(noticed)
+    }
+
+    pub(crate) fn watch_spawn_deadlines(&mut self, ms: i64) -> Result<()> {
+        let agents = self.agents_snapshot.read(self.receipt.database())?;
+        for row in agents.as_object().ok_or("agents_snapshot")?.values() {
+            if !matches!(row["status"].as_str(), Some("admitted" | "running"))
+                || row["start_deadline_ms"].as_i64().unwrap_or(i64::MAX) > ms
+            {
+                continue;
+            }
+            let request = crate::commands::text(row, "spawn_request")?;
+            if !meta(
+                self.receipt.database(),
+                &spawn_notice_key(request),
+                Value::Null,
+            )?
+            .is_null()
+            {
+                continue;
+            }
+            let unit = spawn_unit(&spawn_root(&self.state, request));
+            let tx = self
+                .receipt
+                .database_mut()
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let failure: Option<Option<String>> = tx
+                .query_row(
+                    "SELECT failure FROM native_lifecycle WHERE spawn_request=? AND generation=?
+                 AND started_at_ms IS NULL AND failure IS NOT 'codex_auth_expired'
+                 AND NOT EXISTS(SELECT 1 FROM meta WHERE key=?)",
+                    params![
+                        request,
+                        crate::commands::text(row, "generation")?,
+                        format!("unit-stop:{unit}")
+                    ],
+                    |record| record.get(0),
+                )
+                .optional()?;
+            if let Some(failure) = failure {
+                tx.execute(
+                    "UPDATE native_lifecycle SET state='unreachable'
+                     WHERE spawn_request=? AND generation=? AND state='starting' AND last_seen_ms IS NULL",
+                    params![request, crate::commands::text(row, "generation")?],
+                )?;
+                spawn_notice(
+                    &tx,
+                    row,
+                    failure
+                        .as_deref()
+                        .unwrap_or("Startup deadline expired without a ready native session."),
+                    ms,
+                )?;
+            }
+            tx.commit()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn report_runtime_pin(
+        &mut self,
+        pin: &crate::launch::RuntimePin<'_>,
+        failure: Option<&str>,
+        covered: bool,
+    ) -> Result<()> {
+        let db = self.receipt.database();
+        let key = format!("native-runtime-incident:{}", pin.provider);
+        let previous = meta(db, &key, Value::Null)?;
+        let Some(reason) = failure else {
+            if !previous.is_null() {
+                db.execute("DELETE FROM meta WHERE key=?", [&key])?;
+            }
+            return Ok(());
+        };
+        let incident = json!({"path":pin.path,"sha256":pin.sha256,"reason":reason});
+        if previous == incident {
+            return Ok(());
+        }
+        let at = stamp(self.clock.now_ms())?;
+        let tx = self
+            .receipt
+            .database_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let sequence: i64 =
+            tx.query_row("SELECT coalesce(max(seq),0)+1 FROM events", [], |row| {
+                row.get(0)
+            })?;
+        let id = format!("{key}:{sequence}");
+        if !covered {
+            let body = format!(
+                "Core cannot use its pinned {} runtime.\n{reason}",
+                pin.provider
+            );
+            post(
+                &tx,
+                &id,
+                "lead",
+                "crew-core",
+                &body,
+                &at,
+                crew_store::mail::Kind::Blocked,
+            )?;
+        }
+        crew_store::mail::alarm_once(
+            &tx,
+            &id,
+            "native_runtime_pin",
+            &json!({"provider":pin.provider,"reason":reason}),
+            &at,
+        )?;
+        put_meta(&tx, &key, &incident)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub(crate) fn observe_launch_exit(
         &mut self,
         root: &Path,
@@ -235,6 +463,12 @@ impl Core {
             && exit.status != 0
             && (0..=self.clock.now_ms()).contains(&exit.at_ms)
         {
+            let launch = meta(
+                self.receipt.database(),
+                &format!("spawn:{request}"),
+                Value::Null,
+            )?;
+            let diagnostic = exit.error.as_deref().filter(|line| !line.trim().is_empty());
             if let Some(reason) = terminal_reason(exit.status) {
                 if reason == CODEX_AUTH_EXPIRED {
                     let native: Option<String> = self.receipt.database().query_row(
@@ -273,6 +507,20 @@ impl Core {
                         generation
                     ],
                 )?;
+                if reason == "launch_spec" {
+                    let unstarted = tx
+                        .query_row(
+                            "SELECT started_at_ms IS NULL FROM native_lifecycle
+                         WHERE spawn_request=? AND generation=?",
+                            params![request, generation],
+                            |row| row.get::<_, bool>(0),
+                        )
+                        .optional()?
+                        .unwrap_or(false);
+                    if unstarted {
+                        spawn_notice(&tx, &launch, diagnostic.unwrap_or(reason), exit.at_ms)?;
+                    }
+                }
                 if reason == CODEX_AUTH_EXPIRED {
                     let mut agents = meta(&tx, "snapshot:agents.json", json!({}))?;
                     if agents[name]["spawn_request"] == request
@@ -283,11 +531,11 @@ impl Core {
                         put_meta(&tx, "snapshot:agents.json", &agents)?;
                     }
                     let body = format!(
-                        "Codex worker {name} stopped because its login expired (codex_auth_expired). Sign in again before closing and respawning the worker."
+                        "Codex worker {name} (request {request}) stopped because its login expired (codex_auth_expired) in worktree {}. Sign in again before closing and respawning the worker.",
+                        launch["cwd"].as_str().unwrap_or("unavailable")
                     );
-                    let launch = meta(&tx, &format!("spawn:{request}"), Value::Null)?;
                     let parent = launch["parent"].as_str().unwrap_or("lead");
-                    for recipient in [parent, "concierge"] {
+                    for recipient in [parent, "concierge", "lead"] {
                         let id = format!(
                             "codex-auth-expired:{}",
                             hash(&format!("{request}\0{generation}\0{recipient}"))
@@ -313,13 +561,20 @@ impl Core {
                 tx.commit()?;
                 return Ok(Some(reason));
             }
-            self.receipt.database().execute(
-                "UPDATE native_lifecycle SET state='failed',failure='holder_exit',
+            let fallback = format!("holder_exit (status {})", exit.status);
+            let diagnostic = diagnostic.unwrap_or(&fallback);
+            let tx = self
+                .receipt
+                .database_mut()
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let changed = tx.execute(
+                "UPDATE native_lifecycle SET state='failed',failure=?,
                     runtime_instance=?,last_seen_ms=?,last_progress_seq=NULL,last_progress_ms=NULL,
                     stall_since_ms=NULL,stall_observations=0
                  WHERE spawn_request=? AND generation=? AND started_at_ms IS NULL
                    AND (last_seen_ms IS NULL OR last_seen_ms<?)",
                 params![
+                    diagnostic,
                     exit.runtime_instance,
                     exit.at_ms,
                     request,
@@ -327,6 +582,10 @@ impl Core {
                     exit.at_ms
                 ],
             )?;
+            if changed > 0 {
+                spawn_notice(&tx, &launch, diagnostic, exit.at_ms)?;
+            }
+            tx.commit()?;
         }
         Ok(None)
     }
@@ -534,7 +793,7 @@ mod tests {
         core.hold(false).unwrap();
         core.tick().unwrap();
         core.tick().unwrap();
-        assert_eq!(alarms(core.receipt.database()), ["early-exit".to_string()]);
+        assert_eq!(alarms(core.receipt.database()), ["early-exit", "stale-ack"]);
         let alarm_mail: i64 = core
             .receipt
             .database()
@@ -544,8 +803,78 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(alarm_mail, 1);
+        assert_eq!(alarm_mail, 2);
         assert_eq!(fences(core.receipt.database()), original_fences);
+        drop(core);
+        fs::remove_dir_all(state).unwrap();
+    }
+
+    #[test]
+    fn startup_exit_mails_parent_immediately_and_ignores_foreign_records() {
+        const NOW: i64 = 1_700_000_000_000;
+        let state = std::env::temp_dir().join(format!("crew-startup-exit-{}", std::process::id()));
+        fs::create_dir(&state).unwrap();
+        let clock = Clock::manual(NOW);
+        let mut core = Core::open(&state, clock.clone()).unwrap();
+        let request = "request-early-exit";
+        crew_store::commands::admit(
+            &state,
+            request,
+            &json!({"op":"spawn","kind":"codex","model":"gpt-6.2-sol",
+                "name":"worker","parent":"concierge","cwd":state,"brief":"synthetic.md"}),
+        )
+        .unwrap();
+        core.tick().unwrap();
+        let root = spawn_root(&state, request);
+        let unit = spawn_unit(&root);
+        fs::create_dir_all(root.join("control")).unwrap();
+        let marker = root.join("control/startup-exit.json");
+        let observe = |core: &mut Core| {
+            assert_eq!(
+                core.observe_launch_exit(&root, request, "g1", &unit, "worker", "codex")
+                    .unwrap(),
+                None
+            );
+        };
+        let mut exit = json!({"spawn_request":request,"generation":"g0","unit":unit,
+            "runtime_instance":"0123456789abcdef0123456789abcdef","status":2,
+            "at_ms":NOW,"error":"native_version\nsecond line"});
+        fs::write(&marker, exit.to_string()).unwrap();
+        observe(&mut core);
+        assert!(alarms(core.receipt.database()).is_empty());
+
+        exit["generation"] = json!("g1");
+        fs::write(&marker, exit.to_string()).unwrap();
+        observe(&mut core);
+        assert_eq!(alarms(core.receipt.database()), [request]);
+        drop(core);
+        clock.advance(NOW + STARTUP_DEADLINE_MS + 1).unwrap();
+        let mut core = Core::open(&state, clock.clone()).unwrap();
+        exit["at_ms"] = json!(clock.now_ms());
+        exit["runtime_instance"] = json!("fedcba9876543210fedcba9876543210");
+        exit["error"] = json!("native_runtime_changed");
+        fs::write(&marker, exit.to_string()).unwrap();
+        observe(&mut core);
+        assert_eq!(alarms(core.receipt.database()), [request]);
+        let db = core.receipt.database();
+        let (recipient, body): (String, String) = db.query_row(
+            "SELECT recipient,json_extract(row,'$.text') FROM mail WHERE id GLOB 'spawn-not-started:*'",
+            [], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!(recipient, "concierge");
+        assert_eq!(
+            body,
+            "Worker worker did not start (request request-early-exit).\nnative_version"
+        );
+        assert_eq!(
+            core.status().unwrap()["native_failures"],
+            json!([{"name":"worker",
+            "outcome":"spawn_not_started","request_id":request,"reason":"native_version"}])
+        );
+        assert_eq!(
+            meta(db, "snapshot:agents.json", Value::Null).unwrap()["worker"]["status"],
+            "admitted"
+        );
         drop(core);
         fs::remove_dir_all(state).unwrap();
     }

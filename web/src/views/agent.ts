@@ -4,6 +4,7 @@
 import { fetchItem } from "../api";
 import { h, replace } from "../dom";
 import { href, type PageContext, type PageHandle } from "../nav";
+import { localTimestamp, parseTime } from "../time";
 import type { AgentRow, Source, Text } from "../types";
 import { Scope, SourceLine, agentState, contextLabel, kindMark, modeLabel, modelLabel, nativeId, recordAge, recordNotice, reportsTo, roleLabel, sessionLabel } from "../ui";
 import { mountMailbox } from "./mailbox";
@@ -53,14 +54,19 @@ export function mountAgent(ctx: PageContext): PageHandle {
     head.querySelector(".kind-slot")!.replaceChildren(kindMark(row.kind));
     replace(state, agentState(row));
     const fact = (k: string, v: Node | string) => [h("dt", null, k), h("dd", null, v)];
+    const startedMs = parseTime(row.external ? row.holder?.started : (row.started ?? row.registry?.started));
+    const seatStartedMs = !row.external ? parseTime(row.seat_started) : null;
+    const stamp = (ms: number, kind: string) => h("span", { class: "mono", "data-started": kind, title: new Date(ms).toISOString() }, localTimestamp(ms));
     replace(
       facts,
       fact("model", modelLabel(row)),
       fact("reports to", ((boss) => boss ? h("a", { href: href("agent", boss, "stream") }, boss) : "—")(reportsTo(row))),
+      startedMs !== null && seatStartedMs !== null ? fact("This instance started", stamp(startedMs, "instance")) : startedMs !== null ? fact("Started", stamp(startedMs, "instance")) : null,
+      seatStartedMs !== null ? fact("Seat started", stamp(seatStartedMs, "seat")) : null,
       row.cwd ? fact("cwd", h("span", { class: "mono" }, row.cwd)) : null,
       !row.external ? fact("native id", h("span", { class: "mono" }, nativeId(row) ?? "—")) : null,
-      fact("mode", modeLabel(row)),
-      fact("context", contextLabel(row)),
+      row.record?.pinned && row.record.mode ? fact("mode", modeLabel(row)) : null,
+      row.record?.pinned && row.record.context_tokens != null ? fact("context", contextLabel(row)) : null,
       fact("session", sessionLabel(row)),
       fact("record", row.record ? h("span", null, h("span", { class: "mono", title: row.record.file }, row.record.file.split("/").pop() ?? row.record.file), " · ", recordAge(row)) : h("span", { class: "muted" }, "none")),
       fact("mail", row.mail ? `${row.mail.unread} unread of ${row.mail.total}` : "—"),
@@ -72,7 +78,7 @@ export function mountAgent(ctx: PageContext): PageHandle {
       role ? [h("span", { "data-role": "" }, role), dot()] : null,
       row.external ? [h("span", { "data-headless": "" }, "Headless"), dot()] : null,
       row.model ? [h("span", { "data-brief-model": "" }, modelLabel(row)), dot()] : null,
-      modeLabel(row),
+      row.record?.pinned && row.record.mode ? modeLabel(row) : null,
       known ? [h("span", { class: "muted" }, " · ctx "), contextLabel(row)] : null,
       row.mail ? [dot(), `${row.mail.unread} unread`] : row.external ? null : [dot(), "no mailbox"]);
     const screen = tabButtons.get("screen")!;
@@ -85,6 +91,10 @@ export function mountAgent(ctx: PageContext): PageHandle {
 
   const stream = new AgentStream(name, scope, {
     agent: (r) => {
+      // A roster patch carries public labels. Keep detail-only facts from this
+      // instance's own snapshot until the next full snapshot or generation.
+      const sameInstance = row && row.native?.native_id === r.native?.native_id;
+      if (sameInstance && !("cwd" in r)) r = { ...r, cwd: row?.cwd };
       row = r;
       renderHead();
     },

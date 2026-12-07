@@ -34,9 +34,32 @@ function findOutbox(key: string | null): PostOutbox | undefined {
   return undefined;
 }
 
+export function legacyPostInstance(instance: string): string | null {
+  const colon = instance.indexOf(":");
+  if (colon < 0) return null;
+  const space = instance.slice(0, colon);
+  const tab = instance.slice(colon + 1);
+  if (tab === "timeline") return `${space}:post`;
+  if (tab.startsWith("timeline~")) return `${space}:post~${tab.slice(9)}`;
+  return null;
+}
+
 export function readDraft(instance: string): string {
   const saved = kv.get("view:" + instance);
-  return saved && typeof saved === "object" && "text" in saved && typeof saved.text === "string" ? saved.text : "";
+  const text = saved && typeof saved === "object" && "text" in saved && typeof saved.text === "string" ? saved.text : "";
+  if (text) return text;
+  const legacy = legacyPostInstance(instance);
+  if (!legacy) return "";
+  const old = kv.get("view:" + legacy);
+  const oldText = old && typeof old === "object" && "text" in old && typeof old.text === "string" ? old.text : "";
+  if (!oldText) return "";
+  // Carry over a draft saved in the retired Post tab once, clearing the old copy only after durable write.
+  if (saveDraft(instance, oldText)) {
+    const { text: _dropped, ...rest } = old as Record<string, unknown>;
+    if (Object.keys(rest).length) kv.setDurable("view:" + legacy, rest);
+    else kv.remove("view:" + legacy);
+  }
+  return oldText;
 }
 export function saveDraft(instance: string, text: string): boolean {
   const saved = kv.get("view:" + instance);
@@ -83,8 +106,8 @@ export class PostOutbox {
       void this.mutate((items) => items.map((p) => p.expired ? this.forRetry(p) : p)).then(() => this.schedule());
     } else this.schedule();
   }
-  private read(attachments = this.attachments): PendingPost[] {
-    const saved: unknown = JSON.parse(localStorage.getItem(storageKey(this.instance, attachments)) ?? '{"items":[]}');
+  private read(attachments = this.attachments, instance = this.instance): PendingPost[] {
+    const saved: unknown = JSON.parse(localStorage.getItem(storageKey(instance, attachments)) ?? '{"items":[]}');
     if (!saved || typeof saved !== "object" || !("items" in saved) || !Array.isArray(saved.items) || saved.items.length > OUTBOX_LIMIT) throw new Error("Invalid outbox");
     const seen = new Set<string>();
     return saved.items.map((item) => {
@@ -147,7 +170,9 @@ export class PostOutbox {
       if (files.length) item.attachments = await describeFiles(files);
     } catch { return SAVE_FAILED; }
     const saved = await this.mutate(async (items) => {
-      if (items.length + this.read(!this.attachments).length >= OUTBOX_LIMIT) { full = true; return null; }
+      const legacy = legacyPostInstance(this.instance);
+      const legacyCount = legacy ? this.read(false, legacy).length + this.read(true, legacy).length : 0;
+      if (items.length + this.read(!this.attachments).length + legacyCount >= OUTBOX_LIMIT) { full = true; return null; }
       if (item.attachments) {
         await saveFiles(item.key, files);
         blobsSaved = true;

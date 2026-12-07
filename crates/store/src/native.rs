@@ -179,6 +179,36 @@ fn mentions(v: &Value, id: &str) -> bool {
         _ => false,
     }
 }
+// An earlier inbox result can quote a later mail ID in its message text.
+// Exempt only that text in a different, independently bound parent result.
+// Sibling files, duplicate target envelopes and unknown containers stay fenced.
+fn other_mail_mention(event: &Value, content: &str, receipt: &Receipt) -> bool {
+    let Ok(mut envelope) = crate::strict::parse(content.as_bytes()) else {
+        return false;
+    };
+    let mail = &envelope["crew_mail"];
+    let Some(message) = mail["body"].as_str() else {
+        return false;
+    };
+    if mail["mail_id"]
+        .as_str()
+        .is_none_or(|id| id.is_empty() || id == receipt.mail_id)
+        || !message.contains(&receipt.mail_id)
+        || mail["body_hash"] == receipt.body_hash
+        || mail["body_hash"] != hash(message.as_bytes())
+        || mail["native_id"] != receipt.native_id
+        || mail["recipient"] != receipt.recipient
+        || mail["endpoint"] != receipt.endpoint
+        || mail["turn_id"] != event["payload"]["turn_id"]
+    {
+        return false;
+    }
+    envelope["crew_mail"]["body"] = Value::Null;
+    let mut outer = event.clone();
+    outer["payload"]["item"]["result"]["content"][0]["text"] = Value::Null;
+    !mentions(&envelope, &receipt.mail_id) && !mentions(&outer, &receipt.mail_id)
+}
+
 pub(crate) fn verify(source: &Source, receipt: &Receipt) -> Result<Proof> {
     let files = inventory(&source.root)?;
     let proof = verify_files(source, receipt, files.clone())?;
@@ -340,6 +370,16 @@ fn verify_files(
                 let content = if source.vendor == "codex" {
                     let p = &v["payload"];
                     let item = &p["item"];
+                    if owner_ok
+                        && p["thread_id"] == receipt.native_id
+                        && item["type"] == "McpToolCall"
+                        && let Some(turn) = p["turn_id"].as_str()
+                        && let Ok(content) = codex_content(item, &codex_calls, &codex_exec, turn)
+                        && other_mail_mention(&v, &content, receipt)
+                    {
+                        offset += raw.len() as u64;
+                        continue;
+                    }
                     if !owner_ok
                         || p["thread_id"] != receipt.native_id
                         || p["turn_id"] != receipt.turn_id
@@ -597,4 +637,59 @@ pub(crate) fn caller_id(proof: &Proof) -> Result<String> {
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .ok_or("receipt_tool")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn cited_mail_id_in_earlier_body_does_not_claim_target_delivery() {
+        let receipt = Receipt {
+            mail_id: "target-mail".into(),
+            recipient: "worker".into(),
+            native_id: "parent".into(),
+            endpoint: "fixture".into(),
+            turn_id: "later".into(),
+            body_hash: hash(b"actual message"),
+            record_owner: "parent".into(),
+        };
+        let source = Source {
+            vendor: "codex".into(),
+            root: "/fixture".into(),
+            record: "parent.jsonl".into(),
+        };
+        let event = |mail: &str, turn: &str, message: &str| {
+            let content = json!({"crew_mail":{"mail_id":mail,"recipient":"worker","native_id":"parent",
+                "endpoint":"fixture","turn_id":turn,"body_hash":hash(message.as_bytes()),"body":message}});
+            let call = json!({"type":"response_item","payload":{"type":"function_call","namespace":"mcp__crew_fixture",
+                "name":"inbox","call_id":turn,"arguments":"{}","internal_chat_message_metadata_passthrough":{"turn_id":turn}}});
+            let output = json!({"type":"event_msg","payload":{"type":"item_completed","thread_id":"parent","turn_id":turn,
+                "item":{"type":"McpToolCall","id":turn,"status":"completed","server":"crew_fixture","tool":"inbox","arguments":{},
+                "result":{"isError":false,"content":[{"type":"text","text":content.to_string()}]}}}});
+            format!("{call}\n{output}\n")
+        };
+        let meta = json!({"type":"session_meta","payload":{"id":"parent","cli_version":"0.171.0","source":"cli"}});
+        let first = event("earlier", "first", "Please inspect target-mail");
+        let actual = event("target-mail", "later", "actual message");
+        let verify = |suffix: &str| {
+            let data = format!("{meta}\n{first}{suffix}");
+            verify_files(
+                &source,
+                &receipt,
+                BTreeMap::from([(source.record.clone(), data.into_bytes())]),
+            )
+        };
+        assert!(verify(&actual).is_ok());
+        assert_eq!(verify("").unwrap_err(), "receipt_missing");
+        assert_eq!(
+            verify(&event("target-mail", "foreign", "actual message")).unwrap_err(),
+            "receipt_native_binding"
+        );
+        assert_eq!(
+            verify(&(actual.clone() + &actual)).unwrap_err(),
+            "receipt_duplicate"
+        );
+    }
 }

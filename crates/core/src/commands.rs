@@ -11,6 +11,8 @@ use std::{
 };
 
 #[cfg(test)]
+mod chatgpt_notice_tests;
+#[cfg(test)]
 mod checkout_tests;
 #[cfg(test)]
 mod closed_stream_tests;
@@ -71,6 +73,13 @@ pub(super) fn event(c: &Connection, at: &str, kind: &str, data: &Value) -> Resul
     )?;
     Ok(())
 }
+pub(super) fn meta_digest(sender: &str, conversation: Option<&str>, identity: &str) -> String {
+    if sender.starts_with("chatgpt:") {
+        hash(&json!([sender, conversation, identity]).to_string())
+    } else {
+        hash(identity)
+    }
+}
 pub(super) fn post(
     c: &Connection,
     id: &str,
@@ -80,15 +89,37 @@ pub(super) fn post(
     at: &str,
     kind: crew_store::mail::Kind,
 ) -> Result<()> {
+    post_report(c, id, to, (from, None), body, at, kind)
+}
+
+fn post_report(
+    c: &Connection,
+    id: &str,
+    to: &str,
+    (from, conversation): (&str, Option<&str>),
+    body: &str,
+    at: &str,
+    kind: crew_store::mail::Kind,
+) -> Result<()> {
     let mut row = json!({"id":id,"from":from,"to":to,"text":body,"admitted_at":at,"kind":kind});
-    let delivery = kind.delivery();
-    if delivery == "admitted" {
-        super::stream_mail::address(c, to, &mut row)?;
+    if let Some(conversation) = conversation {
+        row["sender_conversation"] = json!(conversation);
     }
+    let delivery = crew_store::mail::classify_delivery(c, &mut row, kind)?;
+    post_mail(c, row, delivery)
+}
+
+pub(super) fn post_mail(c: &Connection, mut row: Value, delivery: &str) -> Result<()> {
+    let to = text(&row, "to")?.to_owned();
+    if delivery == "admitted" {
+        super::stream_mail::address(c, &to, &mut row)?;
+    }
+    let id = text(&row, "id")?;
+    let body = row["text"].as_str().ok_or("stored_payload")?;
     let inserted = c.execute("INSERT INTO mail(id,recipient,row,body_hash,delivery) VALUES(?,?,?,?,?) ON CONFLICT(id) DO NOTHING",
               params![id,to,row.to_string(),hash(body),delivery])?;
     if inserted == 1 && delivery == "passive" && to == "lead" {
-        crew_store::mail::record_lead_digest(c, id, at)?;
+        crew_store::mail::record_lead_digest(c, id, text(&row, "admitted_at")?)?;
     }
     Ok(())
 }
@@ -171,15 +202,26 @@ pub fn parent_chains(c: &Connection, agents: &Value) -> Result<BTreeMap<String, 
     Ok(chains)
 }
 
-fn beat(c: &Connection, stream_name: &str, caller: &str, at: &str) -> Result<()> {
-    if caller != format!("chatgpt:{stream_name}") && !caller.is_empty() {
+fn beat(c: &Connection, stream_name: &str, body: &Value, at: &str) -> Result<()> {
+    let caller = body["caller"].as_str().unwrap_or("");
+    if !caller.starts_with("chatgpt:") {
         return Ok(());
     }
-    if let Ok(mut row) = stream(c, stream_name) {
-        row["beat"] = json!(at);
-        put_stream(c, stream_name, &row)?;
+    if caller != format!("chatgpt:{stream_name}") {
+        return Err("stream_binding".into());
     }
-    Ok(())
+    let mut row = match stream(c, stream_name) {
+        Ok(row) => row,
+        Err(error) if error.reason == "stream_missing" => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if let Some(reason) =
+        crew_store::mail::admission_context(c, caller, body["sender_conversation"].as_str())?.late
+    {
+        return Err(reason.into());
+    }
+    row["beat"] = json!(at);
+    put_stream(c, stream_name, &row)
 }
 
 impl Core {
@@ -205,6 +247,12 @@ impl Core {
                         return Err("stream_binding".into());
                     }
                     if row["mode"] == "xhigh" {
+                        if row["state"] != "closed"
+                            && crew_store::mail::replacing_conversation(&row)
+                        {
+                            return Ok(Some(json!({"outcome":"xhigh_observed","settled":false,
+                                "alarmed":false,"changed":false})));
+                        }
                         let observation: XhighObservation =
                             serde_json::from_value(body["observation"].clone())
                                 .map_err(|_| Error::from("stream_observation"))?;
@@ -261,7 +309,7 @@ impl Core {
                 if !self.detached_jobs {
                     return Err("detached_jobs_disabled".into());
                 }
-                super::jobs::apply(&tx, &self.state, id, body, &at)?
+                super::jobs::apply(&tx, &self.state, id, body, &at, self.parked_config.as_ref())?
             }
             crew_store::owner_posts::OPERATION => {
                 crew_store::owner_posts::apply(&tx, &self.state, id, body, &at)?
@@ -270,7 +318,9 @@ impl Core {
                 crew_store::owner_posts::apply_reply(&tx, id, body, &at)?
             }
             "stream_begin" | "stream_dispatch" | "stream_cancel" | "stream_result"
-            | "stream_reconcile" => super::stream_commands::apply(&tx, id, body, &at, ms)?,
+            | "stream_reconcile" | "stream_locator" => {
+                super::stream_commands::apply(&tx, id, body, &at, ms)?
+            }
             "timer" => {
                 let requested = text(body, "id")?;
                 let mapped = if let Some(name) = requested.strip_prefix("timer:repeat:") {
@@ -287,7 +337,7 @@ impl Core {
                 let sender = text(body, "from")?;
                 let repeat_name = requested.strip_prefix("timer:repeat:");
                 let job = body.get("job");
-                let (owner, message) = if let Some(job) = job {
+                let (owner, message, job_conversation) = if let Some(job) = job {
                     if !self.detached_jobs {
                         return Err("detached_jobs_disabled".into());
                     }
@@ -299,11 +349,18 @@ impl Core {
                     {
                         return Err("timer_job_fields".into());
                     }
-                    super::jobs::TimerJob::validate(&tx, sender, name, job)?;
-                    (sender, format!("Detached job {name}"))
+                    let conversation = super::jobs::TimerJob::validate(
+                        &tx,
+                        sender,
+                        name,
+                        body["conversation"].as_str(),
+                        job,
+                    )?;
+                    (sender, format!("Detached job {name}"), conversation)
                 } else {
-                    (text(body, "to")?, text(body, "text")?.to_owned())
+                    (text(body, "to")?, text(body, "text")?.to_owned(), None)
                 };
+                let job_conversation = job_conversation.as_deref();
                 let due = text(body, "due_at")?;
                 chrono::DateTime::parse_from_rfc3339(due).map_err(|_| Error::from("timer_due"))?;
                 if let Some(seconds) = body["interval_seconds"].as_i64()
@@ -327,6 +384,7 @@ impl Core {
                         && r["sender"] == sender
                         && r["next_action"] == message
                         && r.get("job") == job
+                        && r["job_conversation"].as_str() == job_conversation
                         && r["interval_seconds"] == body["interval_seconds"]
                         && (r["notify_lead"] == true) == notify_lead
                         && r["status"] != "done"
@@ -338,6 +396,9 @@ impl Core {
                 }));
                 if let Some(job) = job {
                     row["job"] = job.clone();
+                }
+                if let Some(conversation) = job_conversation {
+                    row["job_conversation"] = json!(conversation);
                 }
                 if prior.as_ref().is_some_and(|r| {
                     ["paused", "blocked"].contains(&r["status"].as_str().unwrap_or(""))
@@ -428,8 +489,7 @@ impl Core {
             "queue_next" => {
                 let n = text(body, "stream")?;
                 name(n)?;
-                let caller = body["caller"].as_str().unwrap_or("");
-                beat(&tx, n, caller, &at)?;
+                beat(&tx, n, body, &at)?;
                 let rows = queue(&tx, n)?;
                 // A retry recovers the first committed unfinished reservation,
                 // including an incumbent 'taken' ticket, before considering new work.
@@ -463,6 +523,7 @@ impl Core {
             "queue_done" => {
                 let n = text(body, "stream")?;
                 name(n)?;
+                beat(&tx, n, body, &at)?;
                 let number = body["ticket"]
                     .as_u64()
                     .ok_or_else(|| Error::from("queue_number"))?;
@@ -475,7 +536,6 @@ impl Core {
                 row["summary"] = body["summary"].clone();
                 row["done"] = json!(at);
                 save_task(&tx, &row)?;
-                beat(&tx, n, body["caller"].as_str().unwrap_or(""), &at)?;
                 json!({"outcome":"queue_done","ticket":number,"id":row["id"]})
             }
             "stream_track" => {
@@ -486,7 +546,19 @@ impl Core {
                 if !super::stream_commands::conversation_url(url) {
                     return Err("stream_url".into());
                 }
+                if super::stream_close::pending_at(&tx, url)? {
+                    return Ok(super::stream_commands::stream_refusal(
+                        n,
+                        "stream_provider_stopping",
+                    ));
+                }
                 let mut row = stream(&tx, n).unwrap_or_else(|_| json!({}));
+                if row["provider_close"]["pending"] == true {
+                    return Ok(super::stream_commands::stream_refusal(
+                        n,
+                        "stream_provider_stopping",
+                    ));
+                }
                 if let Some(expected) = body["expected_url"].as_str()
                     && row["url"].as_str() != Some(expected)
                 {
@@ -508,8 +580,10 @@ impl Core {
                     || ["done", "retired", "closed", "stopped"]
                         .contains(&row["state"].as_str().unwrap_or(""))
                     || (supplied.get("mode").is_some() && row["mode"] != supplied["mode"]);
-                if new_tracking && super::stream_commands::verified_live(&row, ms) {
-                    return Ok(super::stream_commands::stream_refusal(n, "verified_live"));
+                if (new_tracking || supplied["state"] == "stopped")
+                    && let Some(reason) = super::stream_commands::working_blocker(&tx, n, &row, ms)?
+                {
+                    return Ok(super::stream_commands::stream_refusal(n, reason));
                 }
                 if row["url"].is_string() && new_tracking {
                     let mut history = row["history"].as_array().cloned().unwrap_or_default();
@@ -542,6 +616,8 @@ impl Core {
                     row["started"] = json!(at);
                     let fields = row.as_object_mut().unwrap();
                     fields.remove("beat");
+                    fields.remove("mail_lifetime");
+                    fields.remove("legacy_report_tracking");
                     fields.remove("research_watch");
                     fields.remove("liveness");
                     row["tracking_id"] = json!(id);
@@ -551,7 +627,7 @@ impl Core {
                 }
                 row["checked"] = Value::Null;
                 put_stream(&tx, n, &row)?;
-                json!({"outcome":"stream_tracked","stream":n})
+                json!({"outcome":"stream_tracked","stream":n,"conversation":crew_store::mail::conversation(&row)})
             }
             "stream_control" => {
                 let n = text(body, "name")?;
@@ -620,12 +696,15 @@ impl Core {
                 let sender = text(body, "from")?;
                 let message = text(body, "text")?;
                 let identity = body["key"].as_str().unwrap_or(id);
-                let key = format!("meta-entry:{}", hash(identity));
+                let conversation = body["sender_conversation"].as_str();
+                let report = crew_store::mail::report_context(&tx, sender, conversation)?;
+                let digest = meta_digest(sender, conversation, identity);
+                let key = format!("meta-entry:{digest}");
                 let prior = meta(&tx, &key, Value::Null)?;
                 if !prior.is_null() {
                     prior
                 } else {
-                    let mail_id = (sender != "lead").then(|| format!("meta:{}", hash(identity)));
+                    let mail_id = (sender != "lead").then(|| format!("meta:{digest}"));
                     let message = message.split_whitespace().collect::<Vec<_>>().join(" ");
                     let delivered = if body["key"].is_string() {
                         format!(
@@ -637,23 +716,27 @@ impl Core {
                         )
                     };
                     if let Some(mail_id) = &mail_id {
-                        post(
+                        post_report(
                             &tx,
                             mail_id,
                             "lead",
-                            sender,
+                            (sender, conversation),
                             &delivered,
                             &at,
                             crew_store::mail::Kind::Meta,
                         )?;
                     }
-                    event(
-                        &tx,
-                        &at,
-                        "meta",
-                        &json!({"from":sender,"text":message,"key":body["key"],"mail_id":mail_id}),
-                    )?;
-                    let answer = json!({"outcome":"meta_recorded","mail_id":mail_id});
+                    let answer = if let Some(reason) = report.late {
+                        json!({"outcome":"late_report","mail_id":mail_id,"reason":reason})
+                    } else {
+                        event(
+                            &tx,
+                            &at,
+                            "meta",
+                            &json!({"from":sender,"text":message,"key":body["key"],"mail_id":mail_id}),
+                        )?;
+                        json!({"outcome":"meta_recorded","mail_id":mail_id})
+                    };
                     put_meta(&tx, &key, &answer)?;
                     answer
                 }
@@ -661,6 +744,9 @@ impl Core {
             "limits_observe" => super::governors::limit(&tx, body, &at, ms)?,
             "maintenance_observe" => super::governors::observe(&tx, body, &at, ms)?,
             "claude_usage" => super::claude_admission::observed(&tx, body, &at, ms)?,
+            "claude_spawn_preflight" => {
+                super::claude_admission::preflight_claude_spawn(&tx, id, body, ms)?
+            }
             "maintenance_authorize" => {
                 super::automation::authorize(&tx, body, ms, self.automations)?
             }
@@ -689,7 +775,17 @@ impl Core {
         &mut self,
         id: &str,
         body: &Value,
+        stop: impl FnMut(&crate::units::Unit) -> Result<()>,
+    ) -> Result<Value> {
+        self.close_requested_in_workspace(id, body, stop, Path::new("/home/agent/workspace"))
+    }
+
+    fn close_requested_in_workspace(
+        &mut self,
+        id: &str,
+        body: &Value,
         mut stop: impl FnMut(&crate::units::Unit) -> Result<()>,
+        workspace: &Path,
     ) -> Result<Value> {
         let name = text(body, "name")?;
         let db = self.receipt.database();
@@ -706,19 +802,26 @@ impl Core {
                 }
             }
         }
+        let prior = meta(db, &format!("stream-close:{id}"), Value::Null)?;
+        let mut provider_stops = prior["provider_stops"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
         for child in descendants.into_iter().rev() {
-            self.close_worker(child, &mut stop, None)?;
+            self.close_worker(child, &mut stop, id, name, workspace, &mut provider_stops)?;
         }
-        let result = json!({"outcome":"closed","name":name,"request_id":id});
-        self.close_worker(name, &mut stop, Some((id, &result)))?;
-        Ok(result)
+        self.close_worker(name, &mut stop, id, name, workspace, &mut provider_stops)?;
+        Ok(super::stream_close::receipt(name, id, &provider_stops))
     }
 
     fn close_worker(
         &mut self,
         name: &str,
         stop: impl FnOnce(&crate::units::Unit) -> Result<()>,
-        command: Option<(&str, &Value)>,
+        request_id: &str,
+        root: &str,
+        workspace: &Path,
+        provider_stops: &mut Vec<Value>,
     ) -> Result<()> {
         let db = self.receipt.database();
         let agents = meta(db, "snapshot:agents.json", json!({}))?;
@@ -758,6 +861,7 @@ impl Core {
             None
         };
         let native = row.as_ref().map(|(id, _)| id.as_str());
+        let mut stopped = false;
         if let Some(unit_name) = &unit_name {
             let saved = meta(db, &format!("unit:{unit_name}"), Value::Null)?;
             let unit = if saved.is_null() && native.is_none() {
@@ -793,11 +897,20 @@ impl Core {
             }
             if let Some(unit) = unit {
                 stop(&unit)?;
+                stopped = true;
             }
             if let Some(native) = native {
                 self.boundary(native, "operator-close", "end")?;
             }
         }
+        // The unit stop callback proves quiescence. Reclamation is optional
+        // and must never prevent closing the seat after a filesystem error.
+        let cleanup = if stopped {
+            super::worktree_cache::reclaim(self.receipt.database(), &agents, name, workspace)
+                .unwrap_or_else(|e| Some(json!({"name":name,"freed_bytes":0,"error":e.reason})))
+        } else {
+            None
+        };
         let notice = crate::worker_fuel::breaker::prepare_notice(
             self.receipt.database(),
             &agents[name],
@@ -810,6 +923,7 @@ impl Core {
         if let Some(n) = name.strip_prefix("chatgpt:") {
             match stream(&tx, n) {
                 Ok(mut row) => {
+                    let previous = row["state"].clone();
                     if row["state"] != "closed" {
                         row["state"] = json!("closed");
                         row["closed"] = json!(at);
@@ -821,6 +935,17 @@ impl Core {
                             &format!("stream-continuation:{action}"),
                             row["continuation_request"].clone(),
                         )?;
+                    }
+                    if let Some(intent) =
+                        super::stream_close::prepare(&tx, request_id, n, &previous, &mut row)?
+                    {
+                        if let Some(existing) =
+                            provider_stops.iter_mut().find(|stop| stop["name"] == name)
+                        {
+                            *existing = intent;
+                        } else {
+                            provider_stops.push(intent);
+                        }
                     }
                     put_stream(&tx, n, &row)?;
                 }
@@ -851,16 +976,21 @@ impl Core {
             [name],
         )?;
         tx.execute("UPDATE tasks SET row=json_set(row,'$.status','paused','$.pause_reason','worker_closed') WHERE owner=? AND id IN (SELECT id FROM task_policy WHERE NOT archived AND id GLOB 'task:*' AND status IN ('ready','active'))",[name])?;
-        if let Some((id, result)) = command {
+        let result = super::stream_close::receipt(root, request_id, provider_stops);
+        super::stream_close::schedule(&tx, request_id, &result)?;
+        if name == root {
             tx.execute(
                 "UPDATE commands SET result=?,applied_ms=? WHERE id=? AND result IS NULL",
-                params![result.to_string(), self.clock.now_ms(), id],
+                params![result.to_string(), self.clock.now_ms(), request_id],
             )?;
         }
         if let Some((id, text)) = notice {
             crate::worker_fuel::breaker::deliver_notice(&tx, &id, &text, self.clock.now_ms())?;
         }
         crate::worker_fuel::breaker::forget_progress(&tx, &agents[name])?;
+        if let Some(cleanup) = cleanup {
+            event(&tx, &at, "worktree_cache_cleanup", &cleanup)?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -950,6 +1080,25 @@ fn finish(tx: &Connection, id: &str, body: &Value, at: &str) -> Result<Value> {
     let sender = text(body, "from")?;
     let summary = text(body, "summary")?;
     let stream_name = sender.strip_prefix("chatgpt:");
+    let conversation = body["sender_conversation"].as_str();
+    let report = crew_store::mail::report_context(tx, sender, conversation)?;
+    let mail_id = format!("done:{}", hash(&format!("{sender}\0{id}")));
+    let message = format!("DONE: {summary}");
+    if let Some(reason) = report.late {
+        let parent = report.parent.as_deref().unwrap_or("lead");
+        post_report(
+            tx,
+            &mail_id,
+            parent,
+            (sender, conversation),
+            &message,
+            at,
+            crew_store::mail::Kind::Done,
+        )?;
+        return Ok(
+            json!({"outcome":"late_report","mail_id":mail_id,"parent":parent,"reason":reason}),
+        );
+    }
     let mut stream_row = stream_name.map(|name| stream(tx, name)).transpose()?;
     let mut agents = if stream_name.is_none() {
         meta(tx, "snapshot:agents.json", json!({}))?
@@ -966,7 +1115,10 @@ fn finish(tx: &Connection, id: &str, body: &Value, at: &str) -> Result<Value> {
     .to_owned();
 
     let forced = body["force"] == true;
-    if !forced {
+    // A completed browser turn may become unaddressable before its completion
+    // report arrives. Keep its unread mail for the watcher, rather than require
+    // an inbox action the caller cannot perform.
+    if !forced && (stream_name.is_none() || crew_store::inbox::addressable(tx, sender)?) {
         let unread: i64 = tx.query_row(
             "SELECT count(*) FROM mail m LEFT JOIN task_policy t ON t.id=m.task_id
              WHERE m.recipient=?1 AND m.read_at IS NULL AND m.delivery='admitted'
@@ -1002,22 +1154,20 @@ fn finish(tx: &Connection, id: &str, body: &Value, at: &str) -> Result<Value> {
         }
     }
     if let (Some(name), Some(mut row)) = (stream_name, stream_row) {
-        // A provider turn can report completion after its operator closed it.
-        if row["state"] != "closed" {
-            row["state"] = json!("done");
-            let fields = row.as_object_mut().unwrap();
-            for field in [
-                "launch_pending",
-                "continuation_pending",
-                "continuation_request",
-            ] {
-                fields.remove(field);
-            }
-            row["hold"] = json!(false);
+        // A saved locator may bind the new conversation before dispatch settles.
+        // Keep its callback route when that conversation reports first.
+        if row["launch_pending"].as_str() != conversation {
+            row.as_object_mut().unwrap().remove("launch_pending");
         }
+        let fields = row.as_object_mut().unwrap();
+        fields.remove("continuation_pending");
+        fields.remove("continuation_request");
+        row["state"] = json!("done");
+        row["hold"] = json!(false);
         row["summary"] = json!(summary);
         row["checked"] = json!(at);
         super::stream_commands::settle_unsent(tx, name, at, "done")?;
+        super::stream_mail::defer_notifications(tx, name, &row)?;
         put_stream(tx, name, &row)?;
     } else if let Some(row) = agents.get_mut(sender)
         && row["status"] != "closed"
@@ -1033,13 +1183,12 @@ fn finish(tx: &Connection, id: &str, body: &Value, at: &str) -> Result<Value> {
     }
     tx.execute("UPDATE tasks SET row=json_set(row,'$.status','done','$.summary',?,'$.ended',?) WHERE owner=? AND id IN (SELECT id FROM task_policy WHERE id GLOB 'task:*' AND status='active' AND NOT archived AND unfenced)",
         params![summary,at,sender])?;
-    let mail_id = format!("done:{}", hash(&format!("{sender}\0{id}")));
-    post(
+    post_report(
         tx,
         &mail_id,
         &parent,
-        sender,
-        &format!("DONE: {summary}"),
+        (sender, conversation),
+        &message,
         at,
         crew_store::mail::Kind::Done,
     )?;
@@ -1125,6 +1274,13 @@ fn admit_spawn(
     }
     let kind = text(body, "kind")?;
     let model = text(body, "model")?;
+    // Default at admission, including requests from a still-running older CLI.
+    // Persist this once; launch replays use the admitted row, not current defaults.
+    let bounded_context = match body.get("codex_bounded_context") {
+        None => kind == "codex",
+        Some(Value::Bool(value)) if kind == "codex" || !value => *value,
+        _ => return Err("codex_context_policy".into()),
+    };
     if crew_session::native_mode(kind, model).is_none() {
         return Err("model_floor".into());
     }
@@ -1186,11 +1342,6 @@ fn admit_spawn(
                 return Err(SPAWN_PREVIOUS_UNCLOSED.into());
             }
         }
-        put_meta(
-            c,
-            &format!("agent-history:{n}:{}", hash(&old.to_string())),
-            old,
-        )?;
     }
     let still_running: bool = c.query_row(
         "SELECT EXISTS(SELECT 1 FROM sessions WHERE recipient=? AND state='running')",
@@ -1226,11 +1377,15 @@ fn admit_spawn(
     let mut row = body.clone();
     row.as_object_mut().unwrap().remove("op");
     row["parent"] = json!(parent);
+    row["codex_bounded_context"] = json!(bounded_context);
+    row["spawn_request"] = json!(id);
     if kind == "claude" && !claude_api {
-        let (selected, policy) =
-            super::claude_admission::spawn_model(c, explicit, &body["claude_sample_sha256"], ms)?;
-        row["model"] = json!(selected);
-        row["claude_policy"] = policy;
+        let decision = super::claude_admission::spawn_model(c, &row, explicit, ms)?;
+        if decision["outcome"] == "refused" {
+            return Ok(decision);
+        }
+        row["model"] = decision["model"].clone();
+        row["claude_policy"] = decision["policy"].clone();
     } else {
         row["model"] = json!(explicit.unwrap_or(model));
     }
@@ -1242,10 +1397,15 @@ fn admit_spawn(
     row["policy_revision"] = pinned["revision"].clone();
     row["status"] = json!("admitted");
     row["started"] = json!(at);
-    row["spawn_request"] = json!(id);
     row["generation"] = json!("g1");
     row["start_deadline_ms"] = json!(ms + super::native_lifecycle::STARTUP_DEADLINE_MS);
-    rows.insert(n.to_owned(), row.clone());
+    if let Some(old) = rows.insert(n.to_owned(), row.clone()) {
+        put_meta(
+            c,
+            &format!("agent-history:{n}:{}", hash(&old.to_string())),
+            &old,
+        )?;
+    }
     put_meta(c, "snapshot:agents.json", &agents)?;
     c.execute("INSERT INTO principals(name,kind,state) VALUES(?,'helper','admitted') ON CONFLICT(name) DO UPDATE SET kind='helper',state='admitted'",[n])?;
     put_meta(c, &format!("spawn:{id}"), &row)?;
@@ -1307,8 +1467,12 @@ mod tests {
                     )
                     .unwrap();
                 } else {
-                    super::put_stream(db, worker, &json!({"state":running,"parent":"manager"}))
-                        .unwrap();
+                    super::put_stream(
+                        db,
+                        worker,
+                        &json!({"state":running,"parent":"manager","tracking_id":worker}),
+                    )
+                    .unwrap();
                 }
                 super::save_task(db, &json!({"id":task_id,"owner":sender,"status":"active"}))
                     .unwrap();
@@ -1338,7 +1502,8 @@ mod tests {
                 let submit = |core: &mut Core, phase: &str| {
                     let id = format!("{sender}:{phase}");
                     commands::admit(&state, &id, &json!({
-                        "op":"done","from":sender,"parent":"lead","summary":"Work completed.","force":force
+                        "op":"done","from":sender,"parent":"lead","summary":"Work completed.","force":force,
+                        "sender_conversation":worker
                     })).unwrap();
                     core.process_commands(now).unwrap();
                     commands::read(&state, &id).unwrap()
@@ -1481,6 +1646,306 @@ mod tests {
     }
 
     #[test]
+    fn claude_spawn_checks_the_explicit_model_before_admitting_it() {
+        use crate::claude_policy::{MYTHOS, OPUS};
+
+        let state =
+            std::env::temp_dir().join(format!("crew-claude-spawn-model-{}", std::process::id()));
+        fs::create_dir(&state).unwrap();
+        let ms = 1_795_558_800_000;
+        let now = ms / 1000;
+        let mut core = Core::open(&state, Clock::manual(ms)).unwrap();
+        let submit = |core: &mut Core, id: &str, operation: &Value| {
+            commands::admit(&state, id, operation).unwrap();
+            core.process_commands(ms).unwrap();
+            commands::read(&state, id).unwrap()
+        };
+        for (exhausted, selected, fable, opus) in [(MYTHOS, OPUS, 100, 10), (OPUS, MYTHOS, 10, 100)]
+        {
+            let observation = submit(
+                &mut core,
+                &format!("usage:{exhausted}"),
+                &json!({
+                    "op":"claude_usage", "sample":{"source":"Claude Code /usage","observed_at":now,"buckets":{
+                        "session":{"used":76,"resets_at":now+300,"period_seconds":18000},
+                        "weekly":{"used":66,"resets_at":now+3600,"period_seconds":604800},
+                        "fable":{"used":fable,"resets_at":now+3600,"period_seconds":604800},
+                        "opus":{"used":opus,"resets_at":now+3600,"period_seconds":604800},
+                    }}
+                }),
+            );
+            assert_eq!(observation["policy"]["model"], selected);
+            let pinned = format!("pinned-{exhausted}");
+            assert_eq!(
+                submit(
+                    &mut core,
+                    &format!("pin:{exhausted}"),
+                    &json!({
+                        "op":"model","name":pinned,"mode":"pin","model":format!("claude:{exhausted}")
+                    })
+                )["outcome"],
+                "model_policy"
+            );
+            let mut launch = json!({"op":"spawn","name":pinned,"kind":"claude","model":OPUS,
+                "cwd":state,"brief":"fixture.md","claude_sample_sha256":observation["sample_sha256"]});
+            let denied = format!("spawn:{exhausted}");
+            let mut preflight = json!({"op":"claude_spawn_preflight","name":pinned,"parent":"lead",
+                "spawn_request":denied,"claude_sample_sha256":observation["sample_sha256"]});
+            let refused = submit(&mut core, &format!("preflight:{denied}"), &preflight);
+            assert_eq!(refused["reason"], "claude_admission_held");
+            assert_eq!(refused["model"], exhausted);
+            let refused_at_launch = submit(&mut core, &denied, &launch);
+            assert_eq!(refused_at_launch["message"], refused["message"]);
+            let db = core.receipt.database();
+            let (alarms, reason): (i64, String) = db
+                .query_row(
+                    "SELECT count(*),json_extract(metadata,'$.reason') FROM events
+                 WHERE kind='spawn_not_started' AND json_extract(metadata,'$.request_id')=?",
+                    [&denied],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(alarms, 1);
+            assert!(reason.contains(exhausted) && reason.contains("selected allowance exhausted"));
+            assert!(
+                !db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM native_lifecycle WHERE spawn_request=?)",
+                    [&denied],
+                    |r| r.get::<_, bool>(0)
+                )
+                .unwrap()
+            );
+            assert!(
+                meta(db, &format!("spawn:{denied}"), Value::Null)
+                    .unwrap()
+                    .is_null()
+            );
+            let active = format!("auto-{selected}");
+            let admitted = format!("spawn:{selected}:auto");
+            preflight["name"] = json!(active);
+            preflight["spawn_request"] = json!(admitted);
+            assert_eq!(
+                submit(&mut core, &format!("preflight:{admitted}"), &preflight)["model"],
+                selected
+            );
+            launch["name"] = json!(active);
+            let accepted = submit(&mut core, &admitted, &launch);
+            assert_eq!(accepted["outcome"], "spawn_admitted");
+            assert_eq!(accepted["model"], selected);
+        }
+        drop(core);
+        fs::remove_dir_all(state).unwrap();
+    }
+
+    #[test]
+    fn close_reclaims_only_unshared_linked_worktree_build_caches_after_stop() {
+        use std::{os::unix::fs::symlink, path::Path, process::Command};
+        let root = std::env::temp_dir().join(format!("crew-close-cache-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let workspace = root.join("workspace");
+        let canonical = workspace.join("project");
+        let linked = workspace.join("project-scratch");
+        let state = root.join("state");
+        fs::create_dir_all(&canonical).unwrap();
+        fs::create_dir(&state).unwrap();
+        let git = |cwd: &Path, args: &[&str]| {
+            let result = Command::new("git")
+                .arg("-C")
+                .arg(cwd)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{:?}: {}",
+                args,
+                String::from_utf8_lossy(&result.stderr)
+            );
+            String::from_utf8(result.stdout).unwrap()
+        };
+        git(&canonical, &["init", "-q"]);
+        fs::write(canonical.join("source.rs"), "fn main() {}").unwrap();
+        git(&canonical, &["add", "source.rs"]);
+        git(
+            &canonical,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "source",
+            ],
+        );
+        git(
+            &canonical,
+            &[
+                "worktree",
+                "add",
+                "-qb",
+                "scratch",
+                linked.to_str().unwrap(),
+            ],
+        );
+        assert!(canonical.join(".git").is_dir());
+        assert!(linked.join(".git").is_file());
+        let make_cache = |cwd: &Path, relative: &str| {
+            let dir = cwd.join(relative);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("cache.bin"), vec![42u8; 8192]).unwrap();
+        };
+        make_cache(&canonical, "target");
+        for path in ["target", "witness/target", "node_modules/.cache"] {
+            make_cache(&linked, path);
+        }
+        let nested = linked.join("witness");
+        fs::write(linked.join("report.md"), "preserve report").unwrap();
+        let mut core = Core::open(&state, Clock::manual(1_795_558_800_000)).unwrap();
+        let add = |core: &mut Core, name: &str, kind: &str, cwd: &Path| {
+            let db = core.receipt.database();
+            let mut agents = meta(db, "snapshot:agents.json", json!({})).unwrap();
+            let request = format!("spawn-{name}");
+            agents[name] = json!({"status":"running","kind":kind,"cwd":cwd,"parent":"lead",
+                "spawn_request":request});
+            put_meta(db, "snapshot:agents.json", &agents).unwrap();
+            let unit =
+                native_lifecycle::spawn_unit(&native_lifecycle::spawn_root(&state, &request));
+            put_meta(
+                db,
+                &format!("unit:{unit}"),
+                &json!({"name":unit,"recipient":name,"system":false}),
+            )
+            .unwrap();
+        };
+        let close = |core: &mut Core, name: &str, cwd: &Path, fail: bool| {
+            let body = json!({"op":"close","name":name});
+            let id = format!("close-{name}-{}", if fail { "fail" } else { "ok" });
+            commands::admit(&state, &id, &body).unwrap();
+            let result = core.close_requested_in_workspace(
+                &id,
+                &body,
+                |unit| {
+                    assert_eq!(unit.recipient, name);
+                    assert!(cwd.join("target").is_dir(), "cleanup before confirmed stop");
+                    if fail {
+                        Err("fixture_stop_failure".into())
+                    } else {
+                        Ok(())
+                    }
+                },
+                &workspace,
+            );
+            if fail {
+                assert!(result.is_err());
+            } else {
+                assert_eq!(result.unwrap()["outcome"], "closed");
+                assert_eq!(commands::read(&state, &id).unwrap()["outcome"], "closed");
+            }
+        };
+        add(&mut core, "canonical", "codex", &canonical);
+        close(&mut core, "canonical", &canonical, false);
+        assert!(canonical.join("target/cache.bin").is_file());
+
+        add(&mut core, "nested", "codex", &nested);
+        let db = core.receipt.database();
+        let mut agents = meta(db, "snapshot:agents.json", json!({})).unwrap();
+        agents["nested"]["status"] = json!("done");
+        put_meta(db, "snapshot:agents.json", &agents).unwrap();
+        add(&mut core, "nested-shared", "codex", &linked);
+        close(&mut core, "nested-shared", &linked, false);
+        assert!(linked.join("target/cache.bin").is_file());
+        close(&mut core, "nested", &nested, false);
+
+        add(&mut core, "first", "codex", &linked);
+        add(&mut core, "second", "claude", &linked);
+        close(&mut core, "first", &linked, false);
+        assert!(linked.join("target/cache.bin").is_file());
+        close(&mut core, "second", &linked, true);
+        assert!(linked.join("target/cache.bin").is_file());
+
+        close(&mut core, "second", &linked, false);
+        for path in ["target", "witness/target", "node_modules/.cache"] {
+            assert!(!linked.join(path).exists(), "cache not reclaimed: {path}");
+        }
+        assert!(linked.join(".git").is_file());
+        assert_eq!(
+            git(&linked, &["branch", "--show-current"]).trim(),
+            "scratch"
+        );
+        assert_eq!(
+            fs::read_to_string(linked.join("source.rs")).unwrap(),
+            "fn main() {}"
+        );
+        assert_eq!(
+            fs::read_to_string(linked.join("report.md")).unwrap(),
+            "preserve report"
+        );
+        let log: String = core
+            .receipt
+            .database()
+            .query_row(
+                "SELECT metadata FROM events WHERE kind='worktree_cache_cleanup'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let log: Value = serde_json::from_str(&log).unwrap();
+        assert_eq!(log["name"], "second");
+        assert!(log["freed_bytes"].as_u64().unwrap() >= 3 * 8192);
+        assert_eq!(log["removed"].as_array().unwrap().len(), 3);
+
+        // Tracked files and symlinks pointing outside the worktree are not caches.
+        make_cache(&linked, "target");
+        git(&linked, &["add", "-f", "target/cache.bin"]);
+        fs::remove_dir(linked.join("witness")).unwrap();
+        symlink(&canonical, linked.join("witness")).unwrap();
+        add(&mut core, "protected", "codex", &linked);
+        close(&mut core, "protected", &linked, false);
+        assert!(linked.join("target/cache.bin").is_file());
+        assert!(canonical.join("target/cache.bin").is_file());
+
+        // A detached build is independent of the seat's stopped unit.
+        make_cache(&linked, "node_modules/.cache");
+        let nested_cwd = linked.join("node_modules");
+        let jobs_db = core.receipt.database();
+        let schedule = json!({"id":"timer:repeat:fixture-build","owner":"lead",
+            "status":"monitoring","project":"crew","title":"fixture build",
+            "next_action":"fixture build","source_refs":[],"due_at":"2026-12-08T00:00:00Z",
+            "interval_seconds":60,"job":{"worktree":nested_cwd,"argv":["/usr/bin/true"]}});
+        super::save_timer(jobs_db, "timer:repeat:fixture-build", &schedule, true).unwrap();
+        add(&mut core, "scheduled-build", "codex", &linked);
+        close(&mut core, "scheduled-build", &linked, false);
+        assert!(linked.join("node_modules/.cache/cache.bin").is_file());
+
+        super::save_timer(
+            core.receipt.database(),
+            "timer:repeat:fixture-build",
+            &schedule,
+            false,
+        )
+        .unwrap();
+        crate::jobs::apply(
+            core.receipt.database(),
+            &state,
+            "fixture-job",
+            &json!({"op":"job_run","owner":"lead","name":"fixture-build",
+                    "worktree":nested_cwd,"argv":["/usr/bin/true"]}),
+            "2026-12-07T00:00:00Z",
+            None,
+        )
+        .unwrap();
+        add(&mut core, "detached-build", "codex", &linked);
+        close(&mut core, "detached-build", &linked, false);
+        assert!(linked.join("node_modules/.cache/cache.bin").is_file());
+
+        drop(core);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn close_and_respawn_preserve_history_and_fence_permanent_launch_refusal() {
         let state = std::env::temp_dir().join(format!("crew-respawn-{}", std::process::id()));
         fs::create_dir(&state).unwrap();
@@ -1507,6 +1972,7 @@ mod tests {
         };
         let prepare = |core: &mut Core, id| {
             let row = meta(core.receipt.database(), &format!("spawn:{id}"), Value::Null).unwrap();
+            assert_eq!(row["codex_bounded_context"], true); // older client omitted the field
             let (root, unit) = core
                 .prepare_native(&config, &row, Some("/fixture/browser"))
                 .unwrap();
@@ -1797,7 +2263,7 @@ mod tests {
     }
 
     #[test]
-    fn browser_capacity_names_live_blockers_and_frees_stale_or_stopped_seats() {
+    fn browser_capacity_holds_suspect_conversations_until_completion_or_close() {
         let state =
             std::env::temp_dir().join(format!("crew-browser-live-cap-{}", std::process::id()));
         fs::create_dir(&state).unwrap();
@@ -1817,7 +2283,6 @@ mod tests {
             ("pro-two", "project", 2),
             ("x-one", "xhigh", 3),
             ("x-two", "xhigh", 4),
-            ("x-three", "xhigh", 5),
             ("tracked-only", "xhigh", 6),
         ] {
             assert_eq!(
@@ -1830,6 +2295,35 @@ mod tests {
             crate::stream_commands::capacity_refusal(core.receipt.database(), "xhigh", "", now)
                 .unwrap()
                 .is_none()
+        );
+        assert_eq!(
+            core.apply_command("launch-x-three", &begin("x-three", "xhigh"), now)
+                .unwrap()["outcome"],
+            "stream_reserved"
+        );
+        assert_eq!(
+            core.apply_command(
+                "dispatch-x-three",
+                &json!({"op":"stream_dispatch","launch":"launch-x-three"}),
+                now
+            )
+            .unwrap()["permit"],
+            true
+        );
+        assert_eq!(
+            core.apply_command(
+                "result-x-three",
+                &json!({"op":"stream_result","launch":"launch-x-three",
+            "result":{"ok":true,"sent":true,"url":url(5)}}),
+                now
+            )
+            .unwrap()["stage"],
+            "confirmed"
+        );
+        assert_eq!(
+            core.apply_command("replace-x-three", &begin("x-three", "xhigh"), now)
+                .unwrap()["reason"],
+            "suspect_working"
         );
 
         for (name, i) in [("pro-one", 1), ("pro-two", 2)] {
@@ -1874,6 +2368,43 @@ mod tests {
             assert!(blockers.iter().all(|r| r["reason"] == "verified_live"));
         }
 
+        // The same admission path used by submit and follow-up mail must
+        // honor the operator's configured Pro target above the default.
+        put_meta(
+            core.receipt.database(),
+            "snapshot:capacity.json",
+            &json!({"pro":4}),
+        )
+        .unwrap();
+        let third = core
+            .apply_command("pro-third", &begin("pro-three", "project"), now)
+            .unwrap();
+        assert_eq!(third["outcome"], "stream_reserved", "{third}");
+        core.apply_command(
+            "cancel-pro-third",
+            &json!({"op":"stream_cancel","launch":"pro-third"}),
+            now,
+        )
+        .unwrap();
+        for (name, i) in [("pro-three", 7), ("pro-four", 8)] {
+            core.apply_command(&format!("track-{name}"), &track(name, "project", i), now)
+                .unwrap();
+            core.apply_command(&format!("observe-{name}"), &json!({"op":"stream_observe","name":name,
+                "tracking_id":format!("track-{name}"),"watch":true,"observation":{"url":url(i),"ok":true,
+                    "state":"working","turn_state":"in_progress","observed_at":stamp(now).unwrap()}}), now).unwrap();
+        }
+        let fifth = core
+            .apply_command("pro-fifth", &begin("pro-five", "project"), now)
+            .unwrap();
+        assert_eq!(fifth["reason"], "chatgpt_capacity", "{fifth}");
+        assert_eq!(fifth["limit"], 4);
+        let blockers = fifth["blockers"].as_array().unwrap();
+        assert_eq!(blockers.len(), 4);
+        assert!(
+            blockers.iter().all(|r| r["reason"] == "verified_live"),
+            "{fifth}"
+        );
+
         let stop = crate::XhighObservation {
             url: url(5),
             ok: true,
@@ -1883,13 +2414,63 @@ mod tests {
             ..Default::default()
         };
         core.observe_xhigh("x-three", &stop).unwrap();
+        let expiry = now + 15 * 60_000;
+        let refusal = core
+            .apply_command("new-after-expiry", &begin("new", "xhigh"), expiry)
+            .unwrap();
+        assert_eq!(refusal["reason"], "chatgpt_capacity");
         assert_eq!(
-            core.apply_command("new-after-stop", &begin("new", "xhigh"), now)
+            refusal["blockers"],
+            json!([
+                {"name":"x-alias","reason":"suspect_working"},
+                {"name":"x-three","reason":"suspect_working"},
+                {"name":"x-two","reason":"suspect_working"}
+            ])
+        );
+        assert_eq!(
+            core.apply_command("replace-x-two", &track("x-two", "xhigh", 9), expiry)
+                .unwrap()["reason"],
+            "suspect_working"
+        );
+
+        let pro_observation = json!({"op":"stream_observe","name":"pro-one","tracking_id":"pro-one",
+            "watch":true,"observation":{"url":url(1),"ok":true,"state":"stopped","turn_state":"complete",
+                "recovering":true,"observed_at":stamp(expiry).unwrap()}});
+        core.apply_command("pro-recovering", &pro_observation, expiry)
+            .unwrap();
+        let refusal = core
+            .apply_command("pro-fifth-suspect", &begin("pro-five", "project"), expiry)
+            .unwrap();
+        assert_eq!(refusal["reason"], "chatgpt_capacity");
+        assert!(
+            refusal["blockers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|r| r["reason"] == "suspect_working")
+        );
+        let mut pro_complete = pro_observation;
+        pro_complete["observation"]["recovering"] = json!(false);
+        core.apply_command("pro-complete", &pro_complete, expiry)
+            .unwrap();
+        assert_eq!(
+            core.apply_command("pro-fifth-settled", &begin("pro-five", "project"), expiry)
+                .unwrap()["outcome"],
+            "stream_reserved"
+        );
+
+        assert_eq!(
+            core.close_requested("close-x-two", &json!({"name":"chatgpt:x-two"}), |_| Ok(()))
+                .unwrap()["outcome"],
+            "stopping"
+        );
+        assert_eq!(
+            core.apply_command("new-after-close", &begin("new", "xhigh"), expiry)
                 .unwrap()["outcome"],
             "stream_reserved"
         );
         let refusal = core
-            .apply_command("named-reservation", &begin("later", "xhigh"), now)
+            .apply_command("named-reservation", &begin("later", "xhigh"), expiry)
             .unwrap();
         assert!(
             refusal["blockers"]
@@ -1898,9 +2479,16 @@ mod tests {
                 .iter()
                 .any(|b| b["name"] == "new" && b["reason"] == "dispatch_reserved")
         );
-        let expiry = now + 15 * 60_000;
+        let exact_completion = crate::XhighObservation {
+            research_complete: true,
+            ..stop
+        };
         assert_eq!(
-            core.apply_command("new-after-expiry", &begin("next", "xhigh"), expiry)
+            core.observe_xhigh("x-three", &exact_completion).unwrap()["settled"],
+            true
+        );
+        assert_eq!(
+            core.apply_command("new-after-completion", &begin("next", "xhigh"), expiry)
                 .unwrap()["outcome"],
             "stream_reserved"
         );
@@ -1914,7 +2502,7 @@ mod tests {
             expiry,
         );
         assert!(!crate::stream_commands::verified_live(&delayed, expiry));
-        assert_eq!(super::stream(db, "x-three").unwrap()["state"], "working");
+        assert_eq!(super::stream(db, "x-three").unwrap()["state"], "stopped");
         drop(core);
         fs::remove_dir_all(state).unwrap();
     }
@@ -2118,9 +2706,9 @@ mod tests {
         super::put_stream(
             db,
             "fixture",
-            &json!({"state":"unconfirmed","hold":true,"launch_pending":"launch",
+            &json!({"state":"unconfirmed","hold":true,"launch_pending":"launch","tracking_id":"launch",
                 "continuation_pending":{"id":"continuation"},
-                "continuation_request":{"id":"continuation","stage":"uncertain"}}),
+                "continuation_request":{"id":"continuation","stage":"uncertain","purpose":"mail"}}),
         )
         .unwrap();
         let uncertain = json!({"name":"fixture","stage":"uncertain","result_hash":"fixture-hash"});
@@ -2141,7 +2729,7 @@ mod tests {
 
         core.apply_command(
             "done-fixture",
-            &json!({"op":"done","from":"chatgpt:fixture","summary":"work completed"}),
+            &json!({"op":"done","from":"chatgpt:fixture","sender_conversation":"launch","summary":"work completed"}),
             now,
         )
         .unwrap();
@@ -2150,11 +2738,8 @@ mod tests {
         let row = super::stream(db, "fixture").unwrap();
         assert_eq!(row["state"], "done");
         assert_eq!(row["hold"], false);
-        for field in [
-            "launch_pending",
-            "continuation_pending",
-            "continuation_request",
-        ] {
+        assert_eq!(row["launch_pending"], "launch");
+        for field in ["continuation_pending", "continuation_request"] {
             assert!(row.get(field).is_none(), "{field}");
         }
         for key in ["stream-launch:launch", "stream-continuation:continuation"] {
@@ -2198,7 +2783,7 @@ mod tests {
         assert!(old.is_string());
         apply(
             "done",
-            json!({"op":"done","from":"chatgpt:fixture","summary":"work completed"}),
+            json!({"op":"done","from":"chatgpt:fixture","sender_conversation":"track","summary":"work completed"}),
         );
         apply("retrack", track);
         observe["tracking_id"] = json!("retrack");

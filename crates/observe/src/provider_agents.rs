@@ -68,7 +68,8 @@ pub(crate) fn stream(name: &str, row: &Value) -> Value {
         "provider": "chatgpt", "model": model, "mode": mode,
         "state": bounded(&row["state"], 48),
         "parent": bounded(&row["parent"], 128),
-        "started": time(&row["started"]),
+        "started": if matches!(row["state"].as_str(), Some("admitted" | "unconfirmed")) { Value::Null } else { time(&row["started"]) },
+        "wait_started": if matches!(row["state"].as_str(), Some("admitted" | "unconfirmed")) { time(&row["started"]) } else { Value::Null },
         "closed": time(&row["closed"]),
         "beat": time(&row["beat"]),
         "last_activity": latest(&[&row["beat"], &positive]),
@@ -81,6 +82,10 @@ pub(crate) fn stream(name: &str, row: &Value) -> Value {
 
 pub(crate) fn job(row: &Value) -> Option<Value> {
     let argv = row["argv"].as_array()?;
+    let failure_only = match row.get("failure_only") {
+        Some(value) => value.as_bool()?,
+        None => false,
+    };
     let gemini = argv
         .first()
         .and_then(Value::as_str)
@@ -96,13 +101,20 @@ pub(crate) fn job(row: &Value) -> Option<Value> {
     } else if gemini {
         "gemini"
     } else {
-        return None;
+        "shell"
     };
     let id = row["id"].as_str()?;
     if id.len() > 92 || !crew_web::dto::valid_name(id) {
         return None;
     }
-    let owner = bounded(&row["owner"], 128);
+    let label = |key: &str| row[key].as_str().filter(|s| crew_web::dto::valid_name(s));
+    let owner = label("owner");
+    let job_name = label("name").unwrap_or(id);
+    let phase = match row["phase"].as_str()? {
+        phase @ ("queued" | "starting" | "running" | "exited" | "failed" | "canceled"
+        | "unknown") => phase,
+        _ => return None,
+    };
     let model = if provider == "gemini" {
         argv.windows(2)
             .find_map(|pair| (pair[0] == "--model").then(|| pair[1].as_str()).flatten())
@@ -110,111 +122,40 @@ pub(crate) fn job(row: &Value) -> Option<Value> {
     } else {
         None
     };
+    let route = if gemini {
+        match argv
+            .windows(2)
+            .find_map(|pair| (pair[0] == "--app").then(|| pair[1].as_str()).flatten())
+        {
+            Some("studio" | "aistudio") => "AI Studio",
+            Some("web") => "Gemini Web",
+            _ => "Gemini",
+        }
+    } else if provider == "codex" {
+        "Codex"
+    } else {
+        "Shell"
+    };
+    let exit_code = row["exit"]["exit_code"].as_i64();
+    let state = match (phase, row["exit"]["result"].as_str(), exit_code) {
+        ("exited", Some("success"), Some(0)) => "exited",
+        ("exited", Some(result), _) if result != "success" => "failed",
+        ("exited", _, Some(code)) if code != 0 => "failed",
+        ("exited", _, _) => "unknown",
+        _ => phase,
+    };
     Some(json!({
         "name": format!("job:{id}"), "agent_name": format!("job:{id}"),
-        "job_name": bounded(&row["name"], 128),
+        "job_name": job_name,
         "provider": provider, "model": model,
-        "state": bounded(&row["phase"], 48),
-        "parent": owner, "started": time(&row["admitted_at"]),
+        "state": state, "route": route,
+        "parent": owner, "failure_only": failure_only,
+        "started": if matches!(row["phase"].as_str(), Some("queued" | "starting")) { Value::Null } else { time(&row["started_at"]) },
+        "wait_started": if matches!(row["phase"].as_str(), Some("queued" | "starting")) { time(&row["admitted_at"]) } else { Value::Null },
         "last_activity": time(&row["finished_at"]),
-        "task": bounded(&row["name"], 128), "url": null,
+        "finished_at": time(&row["finished_at"]), "exit_code": exit_code,
+        "task": format!("job {}", id.get(..8).unwrap_or(id)), "url": null,
     }))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn stream_projection_has_no_recursive_history_and_preserves_evidence() {
-        let row = json!({"state":"unconfirmed","mode":"xhigh","parent":"lead",
-            "started":"2026-12-02T01:00:00Z","checked":"2026-12-02T01:03:00Z",
-            "prompt":"/tmp/brief.md","task":"fix receipt","url":"https://chatgpt.com/c/fixture",
-            "history":[{"tail":"x".repeat(500_000)}],"summary":"private","pending_url":"not evidence"});
-        let actual = stream("fixture", &row);
-        assert_eq!(actual["agent_name"], "chatgpt:fixture");
-        assert_eq!(actual["model"], "xhigh");
-        assert_eq!(actual["state"], "unconfirmed");
-        assert_eq!(actual["task"], "fix receipt");
-        assert_eq!(actual["parent"], "lead");
-        assert_eq!(actual["task_ref"], "brief.md");
-        assert!(actual["last_activity"].is_null());
-        assert_eq!(actual["last_observed"], "2026-12-02T01:03:00+00:00");
-        assert_eq!(actual["url"], "https://chatgpt.com/c/fixture");
-        assert!(actual.get("history").is_none() && actual.get("summary").is_none());
-        assert!(actual.to_string().len() < 1024);
-        assert_eq!(
-            stream("old", &json!({"state":"done","mode":"project"}))["model"],
-            "pro"
-        );
-        assert!(stream("old", &json!({}))["model"].is_null());
-    }
-
-    #[test]
-    fn oversized_stream_inventory_pages_without_losing_active_rows_or_history() {
-        use crew_web::dto::Snapshot;
-        use std::collections::{BTreeMap, BTreeSet};
-        let streams = (0..1400).map(|i| stream(&format!("fixture-{i:04}"),
-            &json!({"state":if i<5 {"working"} else {"done"},"mode":"xhigh","task":"\u{0001}".repeat(600),
-                "history":[{"tail":"large".repeat(5000)}],"url":"https://chatgpt.com/c/fixture"})))
-            .collect::<Vec<_>>();
-        let snapshot = Snapshot {
-            generation: "fixture".into(),
-            seq: 1,
-            taken_at: "2026-12-02T01:00:00Z".into(),
-            view: "agents".into(),
-            name: None,
-            sources: BTreeMap::new(),
-            data: json!({"agents":[],"streams":streams,"jobs":[],"closed_recent":[]}),
-        };
-        let mut before = None::<String>;
-        let mut seen = BTreeSet::new();
-        loop {
-            let mut page = Snapshot {
-                generation: snapshot.generation.clone(),
-                seq: snapshot.seq,
-                taken_at: snapshot.taken_at.clone(),
-                view: snapshot.view.clone(),
-                name: None,
-                sources: BTreeMap::new(),
-                data: snapshot.data.clone(),
-            };
-            roster_page(&mut page, before.as_deref(), 200).unwrap();
-            assert!(serde_json::to_vec(&page).unwrap().len() < 256 * 1024);
-            assert_eq!(page.data["totals"]["streams"], 1400);
-            let rows = page.data["streams"].as_array().unwrap();
-            if before.is_none() {
-                assert!(rows.iter().take(5).all(|r| r["state"] == "working"));
-            }
-            for row in rows {
-                assert!(seen.insert(row["name"].as_str().unwrap().to_owned()));
-            }
-            before = page.data["before"]["streams"].as_str().map(str::to_owned);
-            if before.is_none() {
-                break;
-            }
-        }
-        assert_eq!(seen.len(), 1400);
-    }
-
-    #[test]
-    fn detached_provider_job_state_is_not_inferred_from_admission() {
-        let row = json!({"id":"fixture", "name":"ask-one","owner":"chatgpt:parent",
-            "argv":["/home/agent/.local/bin/crew","gemini","ask","--model","argon"],
-            "phase":"queued","admitted_at":"2026-12-02T01:00:00Z"});
-        let actual = job(&row).unwrap();
-        assert_eq!(actual["provider"], "gemini");
-        assert_eq!(actual["model"], "argon");
-        assert_eq!(actual["state"], "queued");
-        assert_eq!(actual["parent"], "chatgpt:parent");
-        assert!(actual["last_activity"].is_null());
-        assert!(job(&json!({"id":"fixture","argv":["echo","gemini","ask"]})).is_none());
-        assert_eq!(
-            job(&json!({"id":"codex","argv":["codex"],"agent":"codex","phase":"unknown"})).unwrap()
-                ["state"],
-            "unknown"
-        );
-    }
 }
 
 // All roster pages use the same row projection as the live patches. The
@@ -230,10 +171,13 @@ const LISTS: [(&str, usize); 4] = [
 
 fn roster_key(field: &str, row: &Value) -> String {
     let terminal = match field {
-        "streams" => matches!(row["state"].as_str(), Some("done" | "closed" | "retired")),
+        "streams" => matches!(
+            row["state"].as_str(),
+            Some("done" | "closed" | "retired" | "stopped")
+        ),
         "jobs" => !matches!(
             row["state"].as_str(),
-            Some("queued" | "starting" | "running")
+            Some("queued" | "starting" | "running" | "lock-waiting")
         ),
         _ => false,
     };
@@ -241,6 +185,8 @@ fn roster_key(field: &str, row: &Value) -> String {
     let rank = match (field, name) {
         ("agents", "concierge") => 3,
         ("agents", "lead") => 2,
+        ("jobs", _) if !terminal => 2,
+        ("jobs", _) if row["state"] == "failed" => 1,
         _ if terminal => 0,
         _ => 1,
     };
@@ -328,12 +274,8 @@ pub(crate) fn roster_page(
 // The native row is generated by the observer, but strings in its nested
 // state can still be provided by a runtime. Bound them before roster encoding.
 pub(crate) fn native_list(mut row: Value) -> Value {
-    for (field, limit) in [
-        ("model", 256),
-        ("effort", 64),
-        ("parent", 128),
-        ("cwd", 512),
-    ] {
+    row.as_object_mut().unwrap().remove("cwd");
+    for (field, limit) in [("model", 256), ("effort", 64), ("parent", 128)] {
         row[field] = bounded(&row[field], limit);
     }
     if row["native"].is_object() {
@@ -345,11 +287,23 @@ pub(crate) fn native_list(mut row: Value) -> Value {
         }
     }
     if row["record"].is_object() {
-        for (field, limit) in [("file", 512), ("version", 128), ("last_line_at", 64)] {
+        // The agent detail header shares these patches and needs a file label.
+        row["record"]["file"] = json!(
+            row["record"]["file"]
+                .as_str()
+                .and_then(|path| path.rsplit('/').next())
+                .map(|name| prefix(name, 128))
+                .unwrap_or_default()
+        );
+        for (field, limit) in [("version", 128), ("last_line_at", 64)] {
             row["record"][field] = bounded(&row["record"][field], limit);
         }
         if row["record"]["open_tool"].is_object() {
-            for (field, limit) in [("name", 128), ("input", 256), ("since", 64)] {
+            row["record"]["open_tool"]
+                .as_object_mut()
+                .unwrap()
+                .remove("input");
+            for (field, limit) in [("name", 128), ("since", 64)] {
                 row["record"]["open_tool"][field] =
                     bounded(&row["record"]["open_tool"][field], limit);
             }
@@ -370,10 +324,136 @@ pub(crate) fn native_list(mut row: Value) -> Value {
         }
     }
     row["last_activity"] = time(&row["last_activity"]);
+    row["seat_started"] = time(&row["seat_started"]);
     for field in ["started", "closed"] {
         if row["registry"].is_object() {
             row["registry"][field] = time(&row["registry"][field]);
         }
     }
     row
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_projection_has_no_recursive_history_and_preserves_evidence() {
+        let row = json!({"state":"unconfirmed","mode":"xhigh","parent":"lead",
+            "started":"2026-12-02T01:00:00Z","checked":"2026-12-02T01:03:00Z",
+            "prompt":"/tmp/brief.md","task":"fix receipt","url":"https://chatgpt.com/c/fixture",
+            "history":[{"tail":"x".repeat(500_000)}],"summary":"private","pending_url":"not evidence"});
+        let actual = stream("fixture", &row);
+        assert_eq!(actual["agent_name"], "chatgpt:fixture");
+        assert_eq!(actual["model"], "xhigh");
+        assert_eq!(actual["state"], "unconfirmed");
+        assert_eq!(actual["task"], "fix receipt");
+        assert_eq!(actual["parent"], "lead");
+        assert_eq!(actual["task_ref"], "brief.md");
+        assert!(actual["last_activity"].is_null());
+        assert!(actual["started"].is_null());
+        assert_eq!(actual["wait_started"], "2026-12-02T01:00:00+00:00");
+        assert_eq!(actual["last_observed"], "2026-12-02T01:03:00+00:00");
+        assert_eq!(actual["url"], "https://chatgpt.com/c/fixture");
+        assert!(actual.get("history").is_none() && actual.get("summary").is_none());
+        assert!(actual.to_string().len() < 1024);
+        assert_eq!(
+            stream("old", &json!({"state":"done","mode":"project"}))["model"],
+            "pro"
+        );
+        assert!(stream("old", &json!({}))["model"].is_null());
+    }
+
+    #[test]
+    fn oversized_stream_inventory_pages_without_losing_active_rows_or_history() {
+        use crew_web::dto::Snapshot;
+        use std::collections::{BTreeMap, BTreeSet};
+        let streams = (0..1400).map(|i| stream(&format!("fixture-{i:04}"),
+            &json!({"state":if i<5 {"working"} else {"done"},"mode":"xhigh","task":"\u{0001}".repeat(600),
+                "history":[{"tail":"large".repeat(5000)}],"url":"https://chatgpt.com/c/fixture"})))
+            .collect::<Vec<_>>();
+        let snapshot = Snapshot {
+            generation: "fixture".into(),
+            seq: 1,
+            taken_at: "2026-12-02T01:00:00Z".into(),
+            view: "agents".into(),
+            name: None,
+            sources: BTreeMap::new(),
+            data: json!({"agents":[],"streams":streams,"jobs":[],"closed_recent":[]}),
+        };
+        let mut before = None::<String>;
+        let mut seen = BTreeSet::new();
+        loop {
+            let mut page = Snapshot {
+                generation: snapshot.generation.clone(),
+                seq: snapshot.seq,
+                taken_at: snapshot.taken_at.clone(),
+                view: snapshot.view.clone(),
+                name: None,
+                sources: BTreeMap::new(),
+                data: snapshot.data.clone(),
+            };
+            roster_page(&mut page, before.as_deref(), 200).unwrap();
+            assert!(serde_json::to_vec(&page).unwrap().len() < 256 * 1024);
+            assert_eq!(page.data["totals"]["streams"], 1400);
+            let rows = page.data["streams"].as_array().unwrap();
+            if before.is_none() {
+                assert!(rows.iter().take(5).all(|r| r["state"] == "working"));
+            }
+            for row in rows {
+                assert!(seen.insert(row["name"].as_str().unwrap().to_owned()));
+            }
+            before = page.data["before"]["streams"].as_str().map(str::to_owned);
+            if before.is_none() {
+                break;
+            }
+        }
+        assert_eq!(seen.len(), 1400);
+    }
+
+    #[test]
+    fn shell_projection_uses_only_public_evidence() {
+        let mut row = json!({"id":"unit","name":"/not/public","owner":"/private/seat","argv":["/private/bin","TOKEN=private"],
+            "phase":"running","admitted_at":"2026-12-02T01:01:00Z","log_path":"/private/log","worktree":"/private"});
+        let projected = job(&row).unwrap();
+        assert_eq!(projected["provider"], "shell");
+        assert_eq!(projected["job_name"], "unit");
+        assert!(projected["parent"].is_null() && projected["started"].is_null());
+        assert!(!projected.to_string().contains("private"));
+        row["phase"] = json!("exited");
+        for (exit, expected) in [
+            (json!({}), "unknown"),
+            (json!({"exit_code":0,"result":"success"}), "exited"),
+            (json!({"exit_code":0,"result":"timeout"}), "failed"),
+            (json!({"exit_code":13}), "failed"),
+        ] {
+            row["exit"] = exit;
+            assert_eq!(job(&row).unwrap()["state"], expected);
+        }
+    }
+
+    #[test]
+    fn detached_provider_job_state_is_not_inferred_from_admission() {
+        let row = json!({"id":"fixture", "name":"ask-one","owner":"chatgpt:parent",
+            "argv":["/home/agent/.local/bin/crew","gemini","ask","--model","argon"],
+            "phase":"queued","admitted_at":"2026-12-02T01:00:00Z"});
+        let actual = job(&row).unwrap();
+        assert_eq!(actual["provider"], "gemini");
+        assert_eq!(actual["model"], "argon");
+        assert_eq!(actual["state"], "queued");
+        assert_eq!(actual["parent"], "chatgpt:parent");
+        assert!(actual["last_activity"].is_null());
+        assert!(actual["started"].is_null());
+        assert_eq!(actual["wait_started"], "2026-12-02T01:00:00+00:00");
+        let running = job(&json!({"id":"fixture-run", "name":"ask-two","owner":"lead",
+            "argv":["codex","exec"],"agent":"codex","phase":"running","admitted_at":"2026-12-02T01:00:00Z"})).unwrap();
+        assert!(running["started"].is_null());
+        assert!(running["wait_started"].is_null());
+        assert!(job(&json!({"id":"fixture","argv":["echo","gemini","ask"]})).is_none());
+        assert_eq!(
+            job(&json!({"id":"codex","argv":["codex"],"agent":"codex","phase":"unknown"})).unwrap()
+                ["state"],
+            "unknown"
+        );
+    }
 }

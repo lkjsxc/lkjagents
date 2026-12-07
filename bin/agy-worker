@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Launch a detached crew worker with the shared seat failover chain."""
+import argparse
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -13,6 +15,10 @@ import time
 # The stable installed copy is only a dispatcher. Resolve the single adapter
 # pin once, then run the holder and all of its imports from that release.
 entry = Path(__file__).resolve(strict=True)
+# Reserve this account by creating the per-user reservation file.
+reserve = Path.home() / ".local/state/crew/agy-reserve.json"
+if reserve.is_file() and os.environ.get("CREW_AGY_RESERVE_OVERRIDE") != "1":
+    raise SystemExit(f"agy-worker refused: the owner's agy quota is reserved, see {reserve}")
 adapter = entry.with_name("crew-adapters")
 if adapter.is_symlink():
     target = adapter.resolve(strict=True)
@@ -29,39 +35,67 @@ if not adapter.is_file():
     raise SystemExit("Missing crew-adapters beside holder")
 sys.path.insert(0, str(entry.parent))
 
-from crew_seat import (DEFAULT_STATE, SeatRunner, holder_import_check, install_signals,
-                       model_chain, read_policy, write_json)
+from crew_seat import (DEFAULT_STATE, HolderStopped, PolicyReadError, SeatRunner, holder_import_check,
+                       holder_process_identity, install_signals, read_json, read_policy, validated_policy, write_json)
 
 
 def stamp():
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
-def run(name, role, primary, cwd, home):
-    install_signals()
-    seat = SeatRunner(role, name=name, cwd=cwd, home=home, primary=primary)
+STARTUP_TIMEOUT = 10.0
+
+
+def finish_status(path, status, state, result_status, error="", **extra):
+    status.update(state=state, result_status=result_status, error=error, finished_at=stamp(), **extra)
+    write_json(path, status)
+
+
+def run(name, role, primary, cwd, home, parent):
     status_path = home / "status.json"
-    status = {"name": name, "model": seat.primary.name, "backend": seat.primary.backend,
-              "cwd": str(cwd), "pid": os.getpid(), "state": "running", "started_at": stamp()}
-    (home / "pid").write_text(f"{os.getpid()}\n")
-    write_json(status_path, status)
+    status = read_json(status_path)
+    status.update(name=name, cwd=str(cwd), state="starting", started_at=stamp(), **holder_process_identity())
+    seat = None
+    ok, result = False, None
+
+    def initialized():
+        acknowledged = dict(status, model=seat.primary.name, backend=seat.primary.backend,
+                            state="running", initialized_at=stamp())
+        write_json(status_path, acknowledged)
+        status.update(acknowledged)
+
     try:
-        ok, result = seat.worker_task(home / "brief.md")
+        install_signals()
+        write_json(status_path, status)
+        seat = SeatRunner(role, name=name, cwd=cwd, home=home, primary=primary, parent=parent)
+        (home / "pid").write_text(f"{os.getpid()}\n")
+        ok, result = seat.worker_task(home / "brief.md", initialized=initialized)
+    except HolderStopped as stopped:
+        if seat is not None and seat.current is not None:
+            status.update(model=seat.current.name, backend=seat.current.backend)
+        finish_status(status_path, status, "stopped", signal.Signals(stopped.number).name,
+                      signal=stopped.number)
+        return 128 + stopped.number
     except Exception as error:
-        seat.log(f"worker runner failed ({error})")
-        ok, result = False, None
+        message = f"{type(error).__name__}: {error}"
+        if "initialized_at" not in status:
+            finish_status(status_path, status, "failed", "INITIALIZATION_FAILED", message)
+            return 1
+        seat.log(f"worker runner failed ({message})")
+        result = {"status": "RUNNER_FAILED", "error": message}
+
     result = result or {}
     if seat.current:
         status.update(model=seat.current.name, backend=seat.current.backend)
     state = "done" if ok else "failed"
     result_status = result.get("status") or result.get("subtype") or result.get("type") or "NO_RESULT"
-    status.update(state=state, result_status=result_status, error=result.get("error") or "", finished_at=stamp())
-    write_json(status_path, status)
+    finish_status(status_path, status, state, result_status, result.get("error") or "")
     try:
+        # Store admission has millisecond precision, while holder status uses whole seconds.
         already_reported = seat.store(
-            "SELECT 1 FROM mail WHERE id NOT LIKE 'seat-notice-%' AND json_extract(row,'$.from')=? "
-            "AND json_extract(row,'$.admitted_at')>=? LIMIT 1",
-            name, status["started_at"])
+            "SELECT 1 FROM mail WHERE recipient=? AND id NOT LIKE 'seat-notice-%' AND json_extract(row,'$.from')=? "
+            "AND julianday(json_extract(row,'$.admitted_at'))>=julianday(?) LIMIT 1",
+            parent, name, status["started_at"])
     except sqlite3.Error:
         already_reported = None
     if not ok or not already_reported:
@@ -69,35 +103,85 @@ def run(name, role, primary, cwd, home):
     return 0 if ok else 1
 
 
+def await_startup(process, home, *, timeout=STARTUP_TIMEOUT):
+    """Do not confuse Popen with initialization or retry an uncertain launch."""
+    path = home / "status.json"
+    deadline = time.monotonic() + timeout
+    while True:
+        status = read_json(path)
+        if status.get("initialized_at") and status.get("pid") == process.pid:
+            return True
+        if status.get("state") in {"failed", "stopped"}:
+            print(f"Worker initialization failed ({status.get('result_status')}): {status.get('error', '')}",
+                  file=sys.stderr)
+            return False
+        code = process.poll()
+        if code is not None:
+            # Re-read after wait: the daemon may have committed its receipt
+            # between our earlier read and the observed process exit.
+            status = read_json(path)
+            if status.get("initialized_at") and status.get("pid") == process.pid:
+                return True
+            if status.get("state") not in {"failed", "stopped"}:
+                finish_status(path, status, "failed", "STARTUP_EXIT", f"runner exited {code}", pid=process.pid)
+            print(f"Worker exited before acknowledging initialization; see {path}", file=sys.stderr)
+            return False
+        if time.monotonic() >= deadline:
+            # The original daemon may still initialize. Retain independent
+            # launcher evidence without overwriting the daemon-owned status.
+            write_json(home / "startup-wait.json", {"pid": process.pid, "state": "unacknowledged",
+                                                   "observed_at": stamp(), "timeout_seconds": timeout})
+            print(f"Worker initialization unacknowledged; runner {process.pid} may still be alive; "
+                  f"not relaunched. See {path}", file=sys.stderr)
+            return False
+        time.sleep(.05)
+
+
 def main():
     if sys.argv[1:2] == ["--daemon"]:
-        _, _, name, role, primary, cwd, home = sys.argv
-        return run(name, role, primary, Path(cwd), Path(home))
-    if len(sys.argv) != 5:
-        print(f"Usage: {sys.argv[0]} <name> <model> <cwd> <brief_file>", file=sys.stderr)
-        return 2
-    name, model, cwd, brief = sys.argv[1:]
+        _, _, name, role, primary, cwd, home, parent = sys.argv
+        return run(name, role, primary, Path(cwd), Path(home), parent)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("name")
+    parser.add_argument("model")
+    parser.add_argument("cwd")
+    parser.add_argument("brief_file")
+    parser.add_argument("--parent", metavar="NAME", default=os.environ.get("CREW_NAME") or "lead",
+                        help="recipient of done and failed notices (defaults to CREW_NAME or lead)")
+    args = parser.parse_args()
+    name, model, cwd, brief, parent = args.name, args.model, args.cwd, args.brief_file, args.parent
     if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}", name):
-        print("Invalid worker name", file=sys.stderr)
-        return 2
+        parser.error("Invalid worker name")
     primary = model if ":" in model else "agy:" + model
     role = "worker:" + os.environ.get("CREW_WORKER_ROLE", "codex" if primary.startswith("codex:") else "claude")
-    try:
-        model_chain(role, primary, read_policy(os.environ.get("CREW_STATE", DEFAULT_STATE), name))
-    except (KeyError, TypeError, ValueError) as error:
-        print(f"Invalid worker model chain ({error})", file=sys.stderr)
-        return 2
-    cwd = Path(cwd).resolve(strict=True)
-    brief = Path(brief).resolve(strict=True)
     state = Path(os.environ.get("CREW_STATE", DEFAULT_STATE)).resolve()
     home = state / "agy-workers" / name
     os.umask(0o077)
-    home.mkdir(mode=0o700, parents=True)
-    shutil.copyfile(brief, home / "brief.md")
-    with (home / "runner.log").open("ab") as log:
-        process = subprocess.Popen(
-            [sys.executable, "-E", "-s", "-B", str(entry), "--daemon", name, role, primary, str(cwd), str(home)],
-            cwd=cwd, stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+    try:
+        home.mkdir(mode=0o700, parents=True)
+    except OSError as error:
+        print(f"Cannot reserve worker directory {home}: {error}", file=sys.stderr)
+        return 2
+    status_path = home / "status.json"
+    status = {"name": name, "requested_model": primary, "cwd": str(cwd), "state": "starting",
+              "requested_at": stamp()}
+    write_json(status_path, status)
+    try:
+        validated_policy(role, primary, read_policy(state, name))
+        cwd = Path(cwd).resolve(strict=True)
+        brief = Path(brief).resolve(strict=True)
+        shutil.copyfile(brief, home / "brief.md")
+        with (home / "runner.log").open("ab") as log:
+            process = subprocess.Popen(
+                [sys.executable, "-E", "-s", "-B", str(entry), "--daemon", name, role, primary, str(cwd), str(home),
+                 parent],
+                cwd=cwd, stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+    except (OSError, PolicyReadError, KeyError, TypeError, ValueError) as error:
+        finish_status(status_path, status, "failed", "INITIALIZATION_FAILED", str(error))
+        print(f"Worker initialization failed ({error}); see {status_path}", file=sys.stderr)
+        return 2
+    if not await_startup(process, home):
+        return 1
     print(json.dumps({"name": name, "model": model, "cwd": str(cwd), "runner_pid": process.pid, "dir": str(home)}))
     return 0
 

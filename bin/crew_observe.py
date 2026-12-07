@@ -58,7 +58,7 @@ def counts(state):
     log=Path(os.environ.get("CREW_CHATGPT_SUBMITTED",str(Path(os.environ.get("CREW_STATE", Path.home() / ".local/state/crew")) / "submitted.jsonl")))
     return {"day":day,"chatgpt":chatgpt_prompt_counts(log,day),
             "gemini":gemini_counts(state/"gemini",day),
-            "mistral":request_counts(state/"mistral",day,("web",))}
+            "mistral":request_counts(state/"mistral",day,("web","vibe"))}
 
 
 def tail(path, limit=400_000):

@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 import tomllib
 import uuid
 
@@ -22,7 +23,11 @@ def sha(path):
 LAUNCH_CONFIG_EXIT = 78
 
 
-class LaunchConfigChanged(RuntimeError):
+class LaunchFailure(RuntimeError):
+    pass
+
+
+class LaunchConfigChanged(LaunchFailure):
     pass
 
 
@@ -41,10 +46,16 @@ def immutable(path, contents):
 
 
 def codex_settings(config, hook):
+    # The spawn admission pins this choice for the lifetime. Older admissions
+    # omit it and must retain their existing immutable configuration on restart.
+    bounded = config.get("codex_bounded_context") is True and config.get("kind") == "codex"
+    context = ("model_auto_compact_token_limit = 150000\ntool_output_token_limit = 12000\n"
+               if bounded else "tool_output_token_limit = 100000\n")
     settings = (
         f"model = {json.dumps(config['model'])}\n"
         f"model_reasoning_effort = {json.dumps(config.get('effort') or 'high')}\n"
-        'approval_policy = "never"\nsandbox_mode = "danger-full-access"\ntool_output_token_limit = 100000\n'
+        'approval_policy = "never"\nsandbox_mode = "danger-full-access"\n'
+        f"{context}"
         f"\n[projects.{json.dumps(config['cwd'])}]\ntrust_level = \"trusted\"\n"
         '\n[[hooks.PreToolUse]]\nmatcher="Bash"\n[[hooks.PreToolUse.hooks]]\ntype="command"\n'
         f"command={json.dumps(hook)}\ntimeout=5\n"
@@ -98,12 +109,13 @@ def wait_child_and_orphans(process):
     return process.returncode
 
 
-def record_launch_exit(control, identity, status):
+def record_launch_exit(control, identity, status, error):
     # A failed holder can exit before Core has an endpoint to query.
     with tempfile.NamedTemporaryFile(mode="w", dir=control, delete=False) as stream:
         path = Path(stream.name)
         try:
-            json.dump({**identity, "status": status, "at_ms": time.time_ns() // 1_000_000}, stream)
+            json.dump({**identity, "status": status, "at_ms": time.time_ns() // 1_000_000,
+                       "error": error}, stream, ensure_ascii=False)
             stream.flush()
             os.fsync(stream.fileno())
             path.replace(control / "startup-exit.json")
@@ -125,12 +137,18 @@ def main():
     identity = {"spawn_request": config["spawn_request"], "generation": config["generation"],
                 "unit": config["unit"], "runtime_instance": uuid.uuid4().hex}
     try:
-        status, stopping = launch(root, config, control, identity["runtime_instance"])
-    except LaunchConfigChanged as error:
-        print(error, file=sys.stderr)
-        status, stopping = LAUNCH_CONFIG_EXIT, False
+        status, stopping, error = launch(root, config, control, identity["runtime_instance"])
+    except LaunchFailure as failure:
+        status = LAUNCH_CONFIG_EXIT if isinstance(failure, LaunchConfigChanged) else 1
+        stopping, error = False, str(failure)
+    except Exception as failure:
+        traceback.print_exc()
+        status, stopping, error = 1, False, f"launcher error: {type(failure).__name__}"
     if status and not stopping:
-        record_launch_exit(control, identity, status)
+        if error:
+            error = "".join(ch for ch in error.splitlines()[0] if ch.isprintable()).encode()[:512].decode(errors="ignore")
+            print(error, file=sys.stderr)
+        record_launch_exit(control, identity, status, error)
     return status
 
 
@@ -141,11 +159,21 @@ def launch(root, config, control, instance):
     cwd = native_cwd(root, config["cwd"], claude_api)
     runtime = root / "package/bin/codex" if vendor == "codex" else Path(config["claude_runtime"])
     expected = config["codex_sha256"] if vendor == "codex" else config["claude_sha256"]
-    if sha(runtime) != expected:
-        raise RuntimeError("pinned native runtime changed")
+    try:
+        digest = sha(runtime)
+    except FileNotFoundError as error:
+        raise LaunchFailure(f"runtime missing: {runtime}") from error
+    except OSError as error:
+        raise LaunchFailure(f"native_runtime_unreadable: {runtime}") from error
+    if digest != expected:
+        raise LaunchFailure("native_runtime_changed")
     for name in ("crew_native.py", "crew_output.py"):
-        if sha(repo / "bin" / name) != config["adapter_sha256"][name]:
-            raise RuntimeError("pinned native adapter changed")
+        try:
+            matches = sha(repo / "bin" / name) == config["adapter_sha256"][name]
+        except OSError as error:
+            raise LaunchFailure(f"native_adapter_unreadable: {name}") from error
+        if not matches:
+            raise LaunchFailure(f"native_adapter_changed: {name}")
     record = root / ("codex-home/sessions" if vendor == "codex" else "claude-home/projects")
     hook = shlex.join(["/usr/bin/python3", str(repo / "bin/crew_native.py"), "codex-hook", str(control)])
     settings = codex_settings(config, hook)
@@ -196,17 +224,35 @@ def launch(root, config, control, instance):
     }
     template = root / "template.json"
     immutable(template, json.dumps(spec, separators=(",", ":")))
-    process = subprocess.Popen([binary, "session", "--spec", template],
-                               env={**os.environ, "CREW_NATIVE_LAUNCH_INSTANCE": instance})
     stopping = False
     def stop(number, _frame):
         nonlocal stopping
         stopping = True
         process.send_signal(number)
-    for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-        signal.signal(number, stop)
-    status = wait_child_and_orphans(process)
-    return status, stopping
+    # The holder writes one structured CLI refusal. Provider stderr stays in
+    # native.stderr and is never copied into a notice.
+    with tempfile.TemporaryFile(dir=control) as diagnostic:
+        try:
+            process = subprocess.Popen([binary, "session", "--spec", template], stderr=diagnostic,
+                                       env={**os.environ, "CREW_NATIVE_LAUNCH_INSTANCE": instance})
+        except OSError as error:
+            raise LaunchFailure(f"holder_start: {binary}") from error
+        for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            signal.signal(number, stop)
+        status = wait_child_and_orphans(process)
+        diagnostic.seek(0)
+        error = None
+        try:
+            row = json.loads(diagnostic.readline(4097))
+            if isinstance(row, dict) and row.get("outcome") == "refused":
+                reason = row.get("reason")
+                if reason == "native_runtime_missing":
+                    error = f"runtime missing: {runtime}"
+                elif isinstance(reason, str) and reason.isascii() and reason.replace("_", "").isalnum():
+                    error = reason
+        except (ValueError, UnicodeError):
+            pass
+    return status, stopping, error
 
 
 if __name__ == "__main__":

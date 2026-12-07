@@ -1,19 +1,24 @@
 """Lead holder's passive mail, conversation seed, and count-only turn observations."""
 from contextlib import closing
+from datetime import datetime
 import base64
 import binascii
 import json
+from pathlib import Path
 import re
+import shutil
 import sqlite3
 import struct
 import time
+from zoneinfo import ZoneInfo
 
 
-FYI = """
+UNREAD_FYI = """
 WITH latest AS (
     SELECT max(e.seq) AS seq
     FROM events e JOIN mail m ON m.id=json_extract(e.metadata,'$.mail_id')
-    WHERE e.kind='lead_fyi' AND e.seq>? AND m.recipient='lead' AND m.delivery='passive'
+    WHERE e.kind='lead_fyi' AND m.recipient='lead' AND m.delivery='passive' AND m.read_at IS NULL
+      AND NOT EXISTS (SELECT 1 FROM meta WHERE key='mail-output:'||m.id)
     GROUP BY json_extract(m.row,'$.from')
 )
 SELECT e.seq, json_extract(m.row,'$.from'), json_extract(m.row,'$.text')
@@ -28,6 +33,53 @@ ROTATE_WINDOW_DIVISOR = 4
 CLAUDE_WINDOWS = dict.fromkeys(("claude-opus-5-5", "claude-sonnet-5-5", "claude-mythos-5-2"), 1_000_000)
 AGY_NEON_WINDOW = 512_000
 MAIL_COMMAND = re.compile(r"(?:^|[\s;/])crew\s+inbox(?:\s|$)")
+OWNER_DIRECTION_FILE = "owner-direction.md"
+OWNER_DIRECTION_MAX_BYTES = 16 * 1024
+OWNER_DIRECTION_HEADER = "[crew] Canonical standing owner direction"
+CHATGPT_CONVERSATION = re.compile(
+    r"https://chatgpt\.com/(?:g/g-p-[0-9a-f]{32}[^/]*/)?c/([0-9a-f-]{20,})"
+)
+
+
+def read_owner_direction(path, max_bytes=OWNER_DIRECTION_MAX_BYTES):
+    path = Path(path)
+    if not path.is_file():
+        return None
+    with path.open("rb") as source:
+        raw = source.read(max_bytes + 1)
+    truncated = len(raw) > max_bytes
+    if truncated:
+        raw = raw[:max_bytes]
+        for trim in range(1, min(5, len(raw) + 1)):
+            byte = raw[-trim]
+            if byte < 0x80:
+                break
+            if byte >= 0xC0:
+                expected = 2 if byte < 0xE0 else 3 if byte < 0xF0 else 4
+                if trim < expected:
+                    raw = raw[:-trim]
+                break
+    text = raw.decode("utf-8", errors="replace").strip()
+    if not text and not truncated:
+        return None
+    if truncated:
+        text += (f"\n\n[Truncated at {max_bytes} bytes; read the full canonical file at "
+                 f"{path} before acting.]")
+    return text
+
+
+def format_owner_direction(path, max_bytes=OWNER_DIRECTION_MAX_BYTES):
+    path = Path(path)
+    body = read_owner_direction(path, max_bytes=max_bytes)
+    if body is None:
+        return None
+    return (
+        f"{OWNER_DIRECTION_HEADER} ({path})\n"
+        "PRECEDENCE: This file is the canonical standing owner direction. "
+        "It overrides any conflicting, stale, or shortened line in lead-notes.md, "
+        "concierge-notes.md, or other handoff notes.\n"
+        f"{body}"
+    )
 
 
 def snapshot(path):
@@ -40,32 +92,146 @@ def one_line(value, limit):
     return clean if len(clean) <= limit else clean[:limit - 1] + "…"
 
 
-def digest_rows(rows):
-    return [f"- {one_line(sender, 64)}: {one_line(body, 160)}" for _, sender, body in rows]
+def snapshot_object(db, name):
+    try:
+        row = db.execute("SELECT value FROM meta WHERE key=?", (f"snapshot:{name}.json",)).fetchone()
+        value = json.loads(row[0]) if row else None
+        return value if isinstance(value, dict) else None
+    except (sqlite3.Error, ValueError, TypeError):
+        return None
 
 
-def pending_digest(path, cursor):
-    with snapshot(path) as db:
-        rows = db.execute(FYI, (cursor,)).fetchall()
-    if not rows:
-        return "", cursor
-    return "[crew] FYI digest\n" + "\n".join(digest_rows(rows)) + "\n\n", rows[-1][0]
+def capacity_limit(settings, key, default):
+    value = count(settings.get(key))
+    return value if value is not None and value < 2**64 else default
 
 
-def seed(path, notes_path, bootstrap):
+def dispatch_holds_seat(raw, name, now_ms):
+    if raw is None:
+        return False
+    pending = json.loads(raw)
+    if not isinstance(pending, dict) or pending.get("name") != name:
+        return False
+    stage = pending.get("stage")
+    if stage not in ("reserved", "attempted"):
+        return False
+    field, duration_ms = ("reserved_at", 60_000) if stage == "reserved" else ("attempted_at", 480_000)
+    try:
+        at = datetime.fromisoformat(pending.get(field))
+        return at.tzinfo is not None and int(at.timestamp() * 1000) + duration_ms > now_ms
+    except (ValueError, TypeError, OverflowError, OSError):
+        return False
+
+
+def chatgpt_occupancy(db, now_ms):
+    working = {"xhigh": {}, "pro": {}}
+    pending = {"xhigh": set(), "pro": set()}
+    try:
+        for name, raw, launch, continuation in db.execute("""
+            SELECT s.name, s.row, launch.value, continuation.value FROM streams s
+            LEFT JOIN meta launch ON launch.key='stream-launch:' || json_extract(s.row,'$.launch_pending')
+            LEFT JOIN meta continuation ON continuation.key='stream-continuation:' || json_extract(s.row,'$.continuation_request.id')
+            WHERE COALESCE(json_extract(s.row,'$.state'),'unknown') NOT IN ('done','retired','closed')
+            ORDER BY s.name
+        """):
+            stream = json.loads(raw)
+            mode = "xhigh" if stream.get("mode") == "xhigh" else "pro"
+            url = stream.get("url")
+            conversation = CHATGPT_CONVERSATION.fullmatch(url) if isinstance(url, str) else None
+            identity = ("conversation", conversation[1]) if conversation else ("stream", name)
+            state = stream.get("state")
+            liveness = stream.get("liveness")
+            # Core's current verification expires even if the last recorded state is working.
+            verified = (conversation is not None and isinstance(liveness, dict) and liveness.get("url") == url
+                        and type(liveness.get("until_ms")) is int and liveness["until_ms"] > now_ms
+                        and state not in ("admitted", "unconfirmed"))
+            if verified or state in ("active", "running", "working"):
+                working[mode][identity] = verified or working[mode].get(identity, False)
+            if not verified and any(dispatch_holds_seat(dispatch, name, now_ms)
+                                    for dispatch in (launch, continuation)):
+                pending[mode].add(identity)
+    except (sqlite3.Error, ValueError, TypeError, AttributeError):
+        return None
+    return {mode: (len(rows), sum(rows.values()), len(pending[mode].difference(rows)))
+            for mode, rows in working.items()}
+
+
+def chatgpt_capacity_line(occupancy, cap):
+    working, verified, pending = occupancy
+    dispatch = f", {pending} dispatch pending" if pending else ""
+    return f"{working} working ({verified} verified, {working - verified} suspect) / cap {cap}{dispatch}"
+
+
+def claude_bucket(usage, key):
+    bucket = usage.get(key)
+    if not isinstance(bucket, dict):
+        return f"{key} unknown"
+    used = bucket.get("used")
+    percent = f"{used:g}%" if type(used) in (int, float) and 0 <= used <= 100 else "unknown"
+    reset = "unknown"
+    stamp = bucket.get("resets_at")
+    if type(stamp) in (int, float) and stamp > 0:
+        try:
+            reset = datetime.fromtimestamp(stamp, ZoneInfo("Asia/Tokyo")).strftime("%m-%d %H:%M JST")
+        except (KeyError, ValueError, OverflowError, OSError):
+            pass
+    return f"{key} {percent} (reset {reset})"
+
+
+def capacity_lines(db, workspace):
+    settings = snapshot_object(db, "capacity")
+    agents = snapshot_object(db, "agents")
+    codex = "unknown"
+    if settings is not None and agents is not None:
+        # The spawn gate counts admitted seats and excludes terminal rows.
+        occupied = [agent for agent in agents.values() if isinstance(agent, dict)
+                    and agent.get("kind") == "codex" and agent.get("status") not in ("closed", "done", "failed")]
+        astra = sum(agent.get("model") == "gpt-6.2-astra" for agent in occupied)
+        codex = f"{len(occupied)}/{capacity_limit(settings, 'codex_max', 5)} occupied ({astra} Astra)"
+
+    extra_high = pro = "unknown"
+    if settings is not None:
+        streams = chatgpt_occupancy(db, time.time_ns() // 1_000_000)
+        if streams is not None:
+            extra_high = chatgpt_capacity_line(streams["xhigh"], min(capacity_limit(settings, "xhigh", 3), 3))
+            pro = chatgpt_capacity_line(streams["pro"], capacity_limit(settings, "pro", 2))
+
+    usage = snapshot_object(db, "claude-usage")
+    buckets = usage.get("buckets") if usage else None
+    claude = "unknown"
+    if isinstance(buckets, dict) and any(isinstance(buckets.get(key), dict) for key in ("session", "weekly")):
+        claude = ", ".join(claude_bucket(buckets, key) for key in ("session", "weekly"))
+
+    disk = "unknown"
+    try:
+        disk = f"{shutil.disk_usage(workspace).free / 2**30:.1f} GiB"
+    except OSError:
+        pass
+    return ["Capacity", f"- Codex: {codex}", f"- ChatGPT Extra High: {extra_high}",
+            f"- ChatGPT Pro: {pro}", f"- Claude (last observed): {claude}", f"- Workspace disk free: {disk}"]
+
+
+def seed(path, notes_path, bootstrap, owner_direction_path=None, *, workspace):
+    notes_path = Path(notes_path)
+    owner_path = (Path(owner_direction_path) if owner_direction_path is not None
+                  else notes_path.parent / OWNER_DIRECTION_FILE)
+    owner_direction = format_owner_direction(owner_path)
     notes = notes_path.read_text(encoding="utf-8", errors="replace") if notes_path.is_file() else "(No notes saved.)"
     with snapshot(path) as db:
         db.execute("BEGIN")
+        capacity = capacity_lines(db, workspace)
         workers = db.execute("""
             SELECT agent.key, json_extract(agent.value,'$.status')
-            FROM meta, json_each(meta.value) AS agent
+            FROM meta, json_each(CASE WHEN json_valid(meta.value) THEN meta.value END) AS agent
             WHERE meta.key='snapshot:agents.json' AND agent.key NOT IN ('lead','concierge')
               AND json_extract(agent.value,'$.status') IN ('admitted','running','active','working')
             UNION ALL SELECT 'chatgpt:'||name, json_extract(row,'$.state') FROM streams
-              WHERE json_extract(row,'$.state') IN ('active','running','working')
+              WHERE json_extract(CASE WHEN json_valid(row) THEN row END,'$.state')
+                    IN ('active','running','working')
             ORDER BY 1
         """).fetchall()
-        fyi = digest_rows(db.execute(FYI, (0,)).fetchall())
+        fyi = [f"- {one_line(sender, 64)}: {one_line(body, 160)}"
+               for _, sender, body in db.execute(UNREAD_FYI)]
         queues = db.execute("""
             SELECT coalesce(json_extract(row,'$.legacy_stream'),owner), status, count(*)
             FROM task_policy WHERE id GLOB 'queue:*' AND NOT historical AND NOT archived
@@ -76,16 +242,25 @@ def seed(path, notes_path, bootstrap):
             SELECT task_id, json_extract(row,'$.owner'), json_extract(row,'$.due_at')
             FROM timers WHERE enabled ORDER BY 3,1
         """).fetchall()
-    blocks = [bootstrap, f"Lead notes ({notes_path})\n{notes}",
-              "[crew] Current status (Store snapshot)",
-              "Running workers | status",
-              *[f"- {one_line(name, 96)} | {status}" for name, status in workers],
-              "Latest FYI by sender", *fyi,
-              "Queues | status | items",
-              *[f"- {one_line(name, 96)} | {one_line(status, 32)} | {count}" for name, status, count in queues],
-              "Timers | recipient | due (UTC)",
-              *[f"- {one_line(name, 96)} | {one_line(owner, 64)} | {one_line(due, 40)}"
-                for name, owner, due in timers]]
+    blocks = [bootstrap]
+    if owner_direction is not None:
+        blocks.extend([
+            owner_direction,
+            f"Before acting, read and prioritize the canonical standing owner direction at {owner_path} first.",
+        ])
+    blocks.extend([
+        f"Lead notes ({notes_path})\n{notes}",
+        "[crew] Current status (Store snapshot)",
+        *capacity,
+        "Running workers | status",
+        *[f"- {one_line(name, 96)} | {status}" for name, status in workers],
+        *(["Latest unread FYI by sender", *fyi] if fyi else []),
+        "Queues | status | items",
+        *[f"- {one_line(name, 96)} | {one_line(status, 32)} | {count}" for name, status, count in queues],
+        "Timers | recipient | due (UTC)",
+        *[f"- {one_line(name, 96)} | {one_line(owner, 64)} | {one_line(due, 40)}"
+          for name, owner, due in timers],
+    ])
     return "\n".join(blocks)
 
 
@@ -146,7 +321,7 @@ def image_tokens(model, payload):
 
 class TurnUsage:
     """Measure surfaced content alongside the provider's context delta."""
-    def __init__(self, model, phase, prompt, mail_prefix, previous, turn):
+    def __init__(self, model, phase, prompt, previous, turn):
         self.model, self.phase, self.previous, self.turn = model, phase, previous, turn
         self.bytes = {"mail": 0, "tool_output": 0, "replies": 0, "other_prompt": 0}
         self.images = self.image_tokens = 0
@@ -156,8 +331,7 @@ class TurnUsage:
         self.context_seen = False
         self.tools = {}
         self.seen = set()
-        self.add("mail", mail_prefix)
-        self.add("other_prompt", prompt[len(mail_prefix):])
+        self.add("other_prompt", prompt)
 
     def add(self, source, payload):
         if isinstance(payload, str):

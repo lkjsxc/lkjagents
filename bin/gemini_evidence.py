@@ -13,7 +13,7 @@ import uuid
 from browser_requests import write
 
 
-ORIGINS = {"studio": "https://aistudio.google.com", "web": "https://gemini.google.com"}
+ORIGINS = {"studio": "https://aistudio.google.com", "web": "https://gemini.google.com", "task": "https://gemini.google.com"}
 BROWSER_FAILURES = (OSError, RuntimeError, TimeoutError, ValueError)
 
 
@@ -321,7 +321,7 @@ def save_screenshot(tab, run_dir, task):
         return {"screenshot": "unavailable"}
 
 
-def capture(tab, run_dir, result, *, browser, attempt_status, dispatch, answer=None):
+def capture(tab, run_dir, result, *, browser, attempt_status, dispatch, answer=None, screenshot=True):
     app = result["app"]
     stage = result.get("stage", "prepare")
     clicked = dispatch.get("state") == "clicked"
@@ -335,7 +335,7 @@ def capture(tab, run_dir, result, *, browser, attempt_status, dispatch, answer=N
             snapshot = browser_call(tab, SNAPSHOT, {"app": app, "submitted": submitted or clicked,
                                                     "mayHaveDispatched": may_have_dispatched,
                                                     "verify": answer is not None,
-                                                    "id": capture_id if not account_stage else None})
+                                                    "id": capture_id if screenshot and not account_stage else None})
         except BROWSER_FAILURES:
             pass
     visible_answers = snapshot.pop("visible_answer", [])
@@ -353,7 +353,9 @@ def capture(tab, run_dir, result, *, browser, attempt_status, dispatch, answer=N
         fingerprint = answer_fingerprint(answer)
         evidence["readback"] = {**fingerprint, "matches_visible_owned_turn": any(
             fingerprint == answer_fingerprint(text) for text in visible_answers)}
-    if snapshot.get("origin") != app:
+    if not screenshot:
+        evidence["screenshot"] = "not_requested"
+    elif snapshot.get("origin") != app:
         evidence["screenshot"] = "no_owned_origin"
     elif account_stage or snapshot.get("account_overlay"):
         evidence["screenshot"] = "account_overlay"

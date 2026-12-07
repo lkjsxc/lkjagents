@@ -1,45 +1,38 @@
 # lkjagents
 
-lkjagents is a local orchestration system for AI agent teams. Its `crew` CLI and Rust Core maintain durable addressed mail, assignments, queues, timers and native session evidence in SQLite. The optional browser UI observes the same state; provider adapters are opt-in.
+lkjagents gives a team of AI agents a local mailbox and work queue that survive process restarts. A parent can assign work to a named worker, leave the terminal, and later see which messages were read and which work is still pending. The command is `crew`.
 
-- Durable mail and inbox reservations; explicit acknowledgement and replay fences.
-- Independent native session lifetimes, queue admission and parent/child delegation.
-- SQLite-backed scheduling, bounded observer APIs and an optional TypeScript UI.
-- Provider integration code for Codex, Claude and browser-backed assistants. Native/provider installation requires separate configuration, supported runtimes and credentials; it is not part of the offline quickstart.
+A single Rust process called Core coordinates the team. It stores mail, queue claims, timers and session evidence in SQLite. You can try the mail workflow on one Linux machine, playing both sender and recipient yourself.
 
-## Quickstart (Linux)
+## Try it on Linux
 
-Install a current Rust toolchain (edition 2024), a C toolchain, Git, Python 3 and, for the UI, Node.js and npm. Dependencies are fetched from crates.io and npm; no provider account is required for the smoke test.
+Install Git, a current stable Rust toolchain, a C compiler and Python 3. The first build downloads the locked Rust dependencies, including bundled SQLite.
 
 ```sh
+git clone https://github.com/lkjsxc/lkjagents.git
+cd lkjagents
 cargo build --locked -p crew
 ./scripts/smoke.sh target/debug/crew
 ```
 
-To include the web UI before building:
+The script starts Core, sends a review request, restarts Core and retries the send with the same message ID. It checks that the recipient reads the request once and can still see it in history. It uses a temporary home and state directory, cleans up on exit and runs without a provider account.
 
-```sh
-npm --prefix web ci
-npm --prefix web run check
-npm --prefix web run build
-cargo build --locked -p crew
+```text
+PASS: mail survived a Core restart, retry added no duplicate, and the read is in history.
 ```
 
-Run `crew` against an explicitly chosen private directory and configuration, not an existing installation:
+## Use it yourself
 
-```sh
-export CREW_STATE="$(mktemp -d)"
-chmod 700 "$CREW_STATE"
-cp examples/core.json "$CREW_STATE/core.json"
-target/debug/crew core --config "$CREW_STATE/core.json"
-```
+[Run the same exchange in two terminals](docs/setup.md) to inspect each command and keep the state between sessions. To explore the CLI, run `target/debug/crew --help` or `target/debug/crew queue --help`.
 
-In another terminal, export the same `CREW_STATE`, then run `target/debug/crew status` and `target/debug/crew --help`. The default example has no sessions, remote services, detached jobs, or automations. To start the optional local UI, copy `examples/ui.toml`, replace its `state_dir` with the absolute private directory, and run `target/debug/crew ui --config PATH`. Keep it on loopback; never expose it without independent authentication and authorization. Stop the processes before removing the state directory.
+| What you want to do | Where to start |
+| --- | --- |
+| Send work to a recipient, retry a send, or inspect confirmed reads | [Local walkthrough](docs/setup.md#send-and-read-mail) |
+| Trace a CLI request through Core, the store and a provider adapter | [Architecture](docs/architecture.md) |
+| Give workers common instructions about scope and reporting | [Example charter](charters/common.md) |
+| View local activity in a browser | [Optional web UI](docs/setup.md#optional-web-ui) |
+| Connect a provider-backed worker | [Native and browser adapters](docs/setup.md#native-and-browser-adapters) |
 
-See [configuration](docs/setup.md), [architecture](docs/architecture.md) and the [example worker charter](charters/common.md). `cargo test --locked --workspace` runs the Rust unit tests. Provider-dependent fixtures are not included in the public smoke guarantee.
+The example runs two manually operated recipients, `lead` and `concierge`. Running provider-backed sessions requires operator-supplied runtimes, isolation and credentials. Use a dedicated unprivileged account and keep its state, logs and browser profiles private.
 
-## Security and scope
-
-Run with a dedicated unprivileged account. Do not share state, browser profiles, provider credentials, logs or session recordings. Native launch and optional browser transports require deployment-specific configuration; host-specific operational integrations are not distributed. Review provider terms and local security requirements before enabling them. This is an initial source release, not a turn-key production deployment.
-
-Apache-2.0; see [LICENSE](LICENSE) and [NOTICE](NOTICE).
+Licensed under [Apache-2.0](LICENSE). Third-party credits are in [NOTICE](NOTICE).

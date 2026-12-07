@@ -22,6 +22,7 @@ pub struct XhighObservation {
     pub recovering: bool,
     pub user_message_id: Option<String>,
     pub notices: Vec<String>,
+    pub provider_notices: Vec<Value>,
     pub observed_at: Option<String>,
 }
 impl XhighObservation {
@@ -156,12 +157,27 @@ impl Core {
             return Err("stream_binding".into());
         }
         let mut watch = watch_for(&row, &url);
+        let at = stamp(ms)?;
+        if !["retired", "closed"].contains(&row["state"].as_str().unwrap_or(""))
+            && let Some(result) = observation
+        {
+            super::governors::chatgpt_notices(
+                &tx,
+                name,
+                &row["mode"],
+                &json!(result.provider_notices),
+                &at,
+                ms,
+            )?;
+        }
         if !watch["completion"].is_null() {
+            tx.commit()?;
             return Ok(
                 json!({"outcome":"xhigh_observed","settled":true,"alarmed":false,"changed":false}),
             );
         }
         if ["done", "retired", "closed"].contains(&row["state"].as_str().unwrap_or("")) {
+            tx.commit()?;
             return Ok(
                 json!({"outcome":"xhigh_observed","settled":false,"alarmed":false,"changed":false}),
             );
@@ -171,7 +187,6 @@ impl Core {
             .filter(|s| !s.is_empty())
             .unwrap_or("lead")
             .to_owned();
-        let at = stamp(ms)?;
         let mut settled = false;
         let mut alarmed = false;
         let mut changed = false;
@@ -188,7 +203,13 @@ impl Core {
                 "unknown"
             });
             changed = true;
-            stream_commands::observe_liveness(&mut row, &serde_json::to_value(result).unwrap(), ms);
+            if result.state == "working" {
+                stream_commands::observe_liveness(
+                    &mut row,
+                    &serde_json::to_value(result).unwrap(),
+                    ms,
+                );
+            }
             if let Some(turn) = result.completed_turn(&url)
                 && (row["mail_user_message_id"].is_null()
                     || row["mail_user_message_id"].as_str() == result.user_message_id.as_deref())
@@ -197,9 +218,14 @@ impl Core {
                     "research-complete-{}",
                     hash(&format!("{name}\0{url}\0{}", row["tracking_id"]))
                 );
+                let conversation = crew_store::mail::conversation(&row);
                 let meta_key = format!(
                     "meta-entry:{}",
-                    hash(&format!("provider-meta:chatgpt:xhigh:{turn}"))
+                    super::commands::meta_digest(
+                        &format!("chatgpt:{name}"),
+                        conversation,
+                        &format!("provider-meta:chatgpt:xhigh:{turn}")
+                    )
                 );
                 let meta: Option<String> = tx
                     .query_row("SELECT value FROM meta WHERE key=?", [meta_key], |r| {
@@ -218,8 +244,10 @@ impl Core {
                     tx.execute(
                         "UPDATE mail SET delivery='admitted' WHERE id=? AND recipient=?
                          AND delivery='passive' AND read_at IS NULL
+                         AND json_extract(row,'$.sender_conversation')=?
+                         AND json_extract(row,'$.late') IS NULL
                          AND NOT EXISTS(SELECT 1 FROM meta WHERE key='mail-output:'||mail.id)",
-                        params![id, parent],
+                        params![id, parent, conversation],
                     )? == 1
                 } else {
                     false
@@ -257,8 +285,6 @@ impl Core {
                 )?;
                 settled = true;
             }
-            // A stopped page without the full exact-completion predicate is still waiting.
-            // Only the stale timer can release an active seat without exact completion.
         }
         if !settled
             && active(&row)

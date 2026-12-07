@@ -1,10 +1,9 @@
 //! Native launch decisions remain durable in Core; each holder has its own unit.
-use super::{Core, Error, Result, hash, stamp};
+use super::{Core, Error, Result};
 use crate::commands::{meta, put_meta, text};
 use crate::native_lifecycle::{spawn_root, spawn_unit};
 use crate::units::Unit;
 use crew_session::LaunchSpec;
-use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -41,28 +40,59 @@ fn digest(path: &Path) -> Result<String> {
     }
     Ok(format!("{:x}", digest.finalize()))
 }
+pub(crate) struct RuntimePin<'a> {
+    pub provider: &'static str,
+    pub path: PathBuf,
+    pub sha256: &'a str,
+}
+
+pub(crate) fn runtime_unavailable(path: &Path) -> Option<String> {
+    match fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => None,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Some(format!("runtime missing: {}", path.display()))
+        }
+        _ => Some(format!("native_pin: {}", path.display())),
+    }
+}
+
+impl RuntimePin<'_> {
+    pub(crate) fn validation_failure(&self) -> Option<String> {
+        runtime_unavailable(&self.path).or_else(|| {
+            (fs::canonicalize(&self.path).ok().as_ref() != Some(&self.path)
+                || digest(&self.path).ok().as_deref() != Some(self.sha256))
+            .then(|| format!("native_pin: {}", self.path.display()))
+        })
+    }
+}
+
 impl Config {
-    pub fn validate(&self, state: &Path) -> Result<()> {
+    pub(crate) fn runtime_pins(&self) -> [RuntimePin<'_>; 2] {
+        [
+            RuntimePin {
+                provider: "codex",
+                path: self.codex_package.join("bin/codex"),
+                sha256: &self.codex_sha256,
+            },
+            RuntimePin {
+                provider: "claude",
+                path: self.claude_runtime.clone(),
+                sha256: &self.claude_sha256,
+            },
+        ]
+    }
+
+    pub(crate) fn validate_paths(&self, state: &Path) -> Result<()> {
         if self.lead_notes != state.join("lead-notes.md") {
             return Err("native_lead_notes_state".into());
         }
-        for path in [
-            &self.adapter_root,
-            &self.codex_package,
-            &self.claude_runtime,
-            &self.lead_notes,
-        ] {
+        for path in [&self.adapter_root, &self.lead_notes] {
             if !path.is_absolute() || fs::canonicalize(path).ok().as_ref() != Some(path) {
                 return Err("native_path".into());
             }
         }
         if !self.lead_notes.is_file() {
             return Err("native_lead_notes".into());
-        }
-        if digest(&self.codex_package.join("bin/codex"))? != self.codex_sha256
-            || digest(&self.claude_runtime)? != self.claude_sha256
-        {
-            return Err("native_pin".into());
         }
         for name in [
             "crew_claude_login.py",
@@ -240,17 +270,26 @@ impl Core {
         row: &Value,
         root: &Path,
         unit: &Unit,
-    ) -> Result<()> {
+    ) -> Result<Option<PathBuf>> {
+        let launch = read_launch(&root.join("launch.json"))?;
+        let runtime = if row["kind"] == "claude" {
+            PathBuf::from(text(&launch, "claude_runtime")?)
+        } else {
+            config.codex_package.join("bin/codex")
+        };
+        if let Some(reason) = runtime_unavailable(&runtime) {
+            let notified = self.spawn_startup_problem(row, &reason, true)?;
+            return Ok((notified && row["parent"] == "lead").then_some(runtime));
+        }
         let key = format!("native-start:{}", unit.name);
         let previous = meta(self.receipt.database(), &key, json!(0))?
             .as_i64()
             .unwrap_or(0);
         let now = self.clock.now_ms();
         if now.saturating_sub(previous) < 5000 {
-            return Ok(());
+            return Ok(None);
         }
         put_meta(self.receipt.database(), &key, &json!(now))?;
-        let launch = read_launch(&root.join("launch.json"))?;
         if row["kind"] == "claude"
             && row["claude_api"] != true
             && launch["claude_access_only"] != true
@@ -266,7 +305,10 @@ impl Core {
             return Err("unit_status".into());
         }
         if String::from_utf8_lossy(&load.stdout).trim() == "loaded" {
-            return if unit.active()? { Ok(()) } else { unit.start() };
+            if !unit.active()? {
+                unit.start()?;
+            }
+            return Ok(None);
         }
         let adapter = Path::new(text(&launch, "adapter_root")?);
         if !adapter.is_absolute() || fs::canonicalize(adapter).ok().as_deref() != Some(adapter) {
@@ -319,7 +361,7 @@ impl Core {
         if !output.success() {
             return Err("unit_start".into());
         }
-        Ok(())
+        Ok(None)
     }
     pub(crate) fn maintain_native(&mut self, config: &Config) -> Result<()> {
         let agents = meta(self.receipt.database(), "snapshot:agents.json", json!({}))?;
@@ -333,6 +375,7 @@ impl Core {
         let browser_dir = std::env::var("CREW_BROWSER_DIR")
             .ok()
             .filter(|directory| !directory.is_empty());
+        let mut covered_pins = std::collections::BTreeSet::new();
         for (name, current) in agents
             .as_object()
             .ok_or_else(|| Error::from("agents_snapshot"))?
@@ -368,7 +411,7 @@ impl Core {
                 text(&row, "kind")?,
             )? {
                 if reason == "launch_spec" {
-                    self.alarm("spawn_waiting", request, &reason)?;
+                    self.alarm("spawn_waiting", request, reason)?;
                 }
                 continue;
             }
@@ -383,6 +426,7 @@ impl Core {
                         return Err(error);
                     }
                     self.alarm("spawn_waiting", request, &error.reason)?;
+                    self.spawn_startup_problem(&row, &error.reason, false)?;
                     continue;
                 }
             };
@@ -391,15 +435,17 @@ impl Core {
                 && (!resting
                     || row["claude_api"] == true
                         && crate::claude_admission::subscription_rest(&capacity));
-            if may_start && let Err(error) = self.start_native(config, &row, &root, &unit) {
-                self.alarm("spawn_waiting", request, &error.reason)?;
-                if error.reason == "unit_start" && row["start_deadline_ms"].is_i64() {
-                    self.receipt.database().execute(
-                        "UPDATE native_lifecycle SET state='failed',failure='unit_start'
-                         WHERE spawn_request=? AND generation=? AND started_at_ms IS NULL
-                           AND last_seen_ms IS NULL",
-                        params![request, text(&row, "generation")?],
-                    )?;
+            if may_start {
+                match self.start_native(config, &row, &root, &unit) {
+                    Ok(Some(runtime)) => {
+                        covered_pins.insert(runtime);
+                    }
+                    Ok(None) => {}
+                    Err(error) if error.reason == "storage" => return Err(error),
+                    Err(error) => {
+                        self.alarm("spawn_waiting", request, &error.reason)?;
+                        self.spawn_startup_problem(&row, &error.reason, false)?;
+                    }
                 }
             }
             let saved = root.join(if row["kind"] == "codex" {
@@ -452,83 +498,9 @@ impl Core {
                 }
             }
         }
-        Ok(())
-    }
-    pub(crate) fn watch_spawn_deadlines(&mut self, ms: i64) -> Result<()> {
-        let agents = meta(self.receipt.database(), "snapshot:agents.json", json!({}))?;
-        for (name, row) in agents
-            .as_object()
-            .ok_or_else(|| Error::from("agents_snapshot"))?
-        {
-            let Some(request) = row["spawn_request"].as_str() else {
-                continue;
-            };
-            if !["admitted", "running"].contains(&row["status"].as_str().unwrap_or(""))
-                || row["start_deadline_ms"].as_i64().unwrap_or(i64::MAX) > ms
-            {
-                continue;
-            }
-            let stopped = format!(
-                "unit-stop:{}",
-                spawn_unit(&spawn_root(&self.state, request))
-            );
-            let failure: Option<String> = self
-                .receipt
-                .database()
-                .query_row(
-                    "SELECT failure FROM native_lifecycle WHERE spawn_request=? AND generation=?
-                 AND started_at_ms IS NULL AND failure IS NOT NULL AND failure<>'codex_auth_expired'
-                 AND NOT EXISTS(SELECT 1 FROM meta WHERE key=?)",
-                    params![request, text(row, "generation")?, stopped],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            let Some(failure) = failure else {
-                self.receipt.database().execute(
-                    "UPDATE native_lifecycle SET state='unreachable'
-                     WHERE spawn_request=? AND generation=? AND state='starting' AND last_seen_ms IS NULL",
-                    params![request, text(row, "generation")?],
-                )?;
-                continue;
-            };
-            let key = format!("spawn-not-started:{}", hash(request));
-            let at = stamp(ms)?;
-            let parent = row["parent"].as_str().unwrap_or("lead");
-            let cause = match failure.as_str() {
-                "native_exit" => "the provider process exited",
-                "holder_exit" => "the session holder exited",
-                "unit_start" => "the unit manager refused a launch",
-                "launch_spec" => "the holder refused the launch specification",
-                "effective_mode" => "the provider reported unexpected launch settings",
-                "startup_protocol_stall" => {
-                    "the holder repeatedly reported a closed provider protocol"
-                }
-                _ => return Err("native_startup_failure".into()),
-            };
-            let body = format!(
-                "Worker {name} did not become ready within 90 seconds, and {cause}. Inspect its native unit."
-            );
-            let tx = self
-                .receipt
-                .database_mut()
-                .transaction_with_behavior(TransactionBehavior::Immediate)?;
-            super::commands::post(
-                &tx,
-                &key,
-                parent,
-                "crew-core",
-                &body,
-                &at,
-                crew_store::mail::Kind::Blocked,
-            )?;
-            crew_store::mail::alarm_once(
-                &tx,
-                &key,
-                "spawn_not_started",
-                &json!({"name":name,"request_id":request,"reason":failure}),
-                &at,
-            )?;
-            tx.commit()?;
+        for pin in config.runtime_pins() {
+            let failure = runtime_unavailable(&pin.path);
+            self.report_runtime_pin(&pin, failure.as_deref(), covered_pins.contains(&pin.path))?;
         }
         Ok(())
     }
